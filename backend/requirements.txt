@@ -3,3 +3,11 @@ ag-ui-adk==0.15.1
 fastapi==0.168.4
 uvicorn[standard]==0.58.0
 python-dotenv==1.2.4
+
+# RAG: PDF loading, splitting, embeddings, vector storage
+langchain-community==0.4.2
+langchain-text-splitters==1.2.0
+langchain-google-genai==4.6.1
+pypdf==7.4.2
+supabase==2.34.3
+python-multipart==0.0.37
