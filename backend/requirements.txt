@@ -1,0 +1,5 @@
+google-adk==2.17.1
+ag-ui-adk==0.15.1
+fastapi==0.168.4
+uvicorn[standard]==0.58.0
+python-dotenv==1.2.4
