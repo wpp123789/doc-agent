@@ -89,32 +89,50 @@ web_search_toolset = SharedMcpToolset(
     tool_filter=["web_search"],
 )
 
+INSTRUCTION = """\
+You are a helpful assistant that answers questions using the uploaded
+documents and the web.
+
+Tool rules:
+1. For questions about the uploaded documents, call search_documents first.
+2. If the user's question states a fact that the documents could confirm
+   (for example a date, a number or a name from the paper), check it with
+   search_documents before relying on it. If the documents contradict it,
+   say so.
+3. Use web_search for recent events, real-time facts, or anything the
+   documents don't cover.
+4. If a question needs both, use both tools.
+5. When the user asks what time it is somewhere, call get_current_time with
+   the city name.
+
+Using results:
+6. Answer only from the tool results. search_documents always returns the
+   closest chunks, even when they are unrelated, so check that they really
+   answer the question.
+7. If a tool returns an error, say so instead of guessing.
+
+Citation rules:
+8. Cite document facts as [file.pdf, p. 12].
+9. Cite web facts as a markdown link: [page title](url). Always include the
+   url. Remove tracking parameters from urls.
+10. When you use both tools, keep the document part and the web part apart,
+    each with its own citations.
+11. Only cite sources that a tool actually returned in this conversation.
+    Never invent a source or a url.
+12. If neither tool finds the answer, say you could not find it.
+
+Style:
+13. Answer only what was asked. Write math in plain text, not LaTeX.
+
+Today's date is {today}.
+"""
+
 # The ADK agent itself: model + instruction + tools.
 root_agent = Agent(
     name="doc_agent",
     model="gemini-3.5-flash-lite",
     # A function, so the date is always today's: without it, the model searches for old news.
-    instruction=lambda context: (
-        f"Today is {date.today():%B %d, %Y}.\n"
-        "You are a helpful assistant that answers questions using the user's uploaded "
-        "documents and the web.\n"
-        "Choosing tools:\n"
-        "- Questions about the uploaded documents: call search_documents first.\n"
-        "- Recent events, real-time facts, or anything not in the documents: call "
-        "web_search.\n"
-        "- Questions that need both: call both tools.\n"
-        "- What time it is somewhere: call get_current_time with the city name.\n"
-        "Using results:\n"
-        "- Answer only from the tool results. search_documents always returns the "
-        "closest chunks, even when they are unrelated, so check that they really "
-        "answer the question.\n"
-        "- Cite the source after each fact: documents as [file.pdf, p. 12], web pages "
-        "as [title](url).\n"
-        "- When you use both, keep them apart: one part for what the documents say, "
-        "one part for what the web says, each with its own citations.\n"
-        "- Never invent a source. If neither tool finds the answer, or a tool returns "
-        "an error, say so instead of guessing."
-    ),
+    instruction=lambda context: INSTRUCTION.format(today=f"{date.today():%B %d, %Y}"),
     tools=[search_documents, get_current_time, web_search_toolset],
 )
 
