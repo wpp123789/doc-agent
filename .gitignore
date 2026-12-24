@@ -8,6 +8,9 @@
 __pycache__/
 *.pyc
 
+# ADK (local sessions from adk web)
+.adk/
+
 # Node / Next.js
 node_modules/
 .next/

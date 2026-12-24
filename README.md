@@ -10,8 +10,16 @@ A document Q&A agent, built as a portfolio project.
 - **RAG:** PDFs are split with LangChain, embedded with `gemini-embedding-001` (768
   dimensions) and stored in Supabase Postgres with pgvector.
 
-The agent has two tools: `search_documents(query)`, which finds relevant passages in the
-uploaded PDFs, and `get_current_time(city)`, a small demo tool.
+- **Web search:** our own [MCP](https://modelcontextprotocol.io) server, which calls the
+  [Tavily](https://tavily.com) Search API.
+
+The agent has three tools:
+
+| Tool | What it does | How it is connected |
+| --- | --- | --- |
+| `search_documents(query)` | finds relevant passages in the uploaded PDFs | Python function |
+| `web_search(query, max_results)` | searches the web for recent or missing facts | MCP server, over stdio |
+| `get_current_time(city)` | small demo tool | Python function |
 
 Built by following the official guide: https://adk.dev/integrations/copilotkit/
 
@@ -23,9 +31,10 @@ doc-agent/
 │   ├── agent.py            # ADK agent + FastAPI app with the /ag-ui and /upload endpoints
 │   ├── rag.py              # PDF ingestion and the search_documents tool
 │   ├── ingest.py           # command line: ingest one PDF
+│   ├── mcp_server/web_search_server.py  # MCP server with the web_search tool
 │   ├── sql/001_documents.sql  # table, HNSW index and search function
 │   ├── requirements.txt    # pinned Python dependencies
-│   └── .env.example        # template for the Gemini and Supabase keys
+│   └── .env.example        # template for the Gemini, Supabase and Tavily keys
 ├── frontend/
 │   ├── app/
 │   │   ├── api/copilotkit/[[...slug]]/route.ts  # CopilotKit runtime → backend
@@ -46,6 +55,7 @@ doc-agent/
 - Node.js 20 or later
 - A Gemini API key from https://aistudio.google.com/apikey
 - A [Supabase](https://supabase.com) project
+- A Tavily API key from https://app.tavily.com (only needed for web search)
 
 ## Set up the database (once)
 
@@ -68,6 +78,45 @@ uvicorn agent:app --reload --port 8000
 
 The AG-UI endpoint is now at `http://localhost:8000/ag-ui`, and PDF upload is at
 `POST http://localhost:8000/upload`.
+
+You don't start the MCP server yourself: the agent runs it as a subprocess the first time
+it is needed, and stops it when the backend shuts down.
+
+## Test the MCP server on its own
+
+The [MCP Inspector](https://github.com/modelcontextprotocol/inspector) is a small client for
+trying out MCP servers. From `backend/`, with the virtual environment active:
+
+```bash
+npx @modelcontextprotocol/inspector python mcp_server/web_search_server.py
+```
+
+In the page it opens, click **Connect**, then **Tools** → **List Tools** → `web_search`,
+enter a query and run it. The same from the command line:
+
+```bash
+# list the tools (no Tavily key needed)
+npx @modelcontextprotocol/inspector --cli python mcp_server/web_search_server.py \
+  --method tools/list
+
+# call web_search (uses one Tavily credit)
+npx @modelcontextprotocol/inspector --cli python mcp_server/web_search_server.py \
+  --method tools/call --tool-name web_search --tool-arg query="latest Python release"
+
+# see the missing-key error, whatever is in .env
+npx @modelcontextprotocol/inspector --cli env TAVILY_API_KEY= python mcp_server/web_search_server.py \
+  --method tools/call --tool-name web_search --tool-arg query="test"
+```
+
+## Test the agent with adk web
+
+ADK's developer UI shows every tool call with its arguments and result:
+
+```bash
+cd backend
+source .venv/bin/activate
+adk web . --port 8001                # then open http://localhost:8001
+```
 
 ## Add a document
 
@@ -94,4 +143,9 @@ npm run dev
 ```
 
 Open http://localhost:3000 and upload a PDF and ask a question about it. Answers cite
-their source like `[file.pdf, p. 12]`. *"What time is it in Tokyo?"* tests the other tool.
+their source like `[file.pdf, p. 12]`, or a link for web results. To try each tool:
+
+- *"How many attention heads does the base Transformer use?"* → `search_documents`
+- *"What is the latest stable Python version?"* → `web_search`
+- *"How does the paper define attention, and what is this week's AI news?"* → both
+- *"What time is it in Tokyo?"* → `get_current_time`

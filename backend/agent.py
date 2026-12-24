@@ -5,8 +5,10 @@ Run with:  uvicorn agent:app --reload --port 8000
 
 import logging
 import shutil
+import sys
 import tempfile
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -15,6 +17,9 @@ from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from google.adk.agents import Agent
 from google.adk.apps import App, ResumabilityConfig
+from google.adk.tools.mcp_tool import McpToolset
+from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
+from mcp import StdioServerParameters
 from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
 from pypdf.errors import PyPdfError
 
@@ -56,21 +61,61 @@ def get_current_time(city: str) -> dict:
     return {"status": "success", "city": city, "time": now.strftime("%Y-%m-%d %H:%M:%S %Z")}
 
 
+class SharedMcpToolset(McpToolset):
+    """An McpToolset that stays connected until the app shuts down.
+
+    ag_ui_adk closes the agent's toolsets after every chat message, which would
+    cut off a web search still running in another chat. So close() does nothing.
+    """
+
+    async def close(self) -> None:
+        pass
+
+    async def shutdown(self) -> None:
+        await super().close()
+
+
+# MCP client: starts our web search server as a subprocess and talks to it over stdio.
+# Nothing is started here: ADK connects when the agent first needs its tools.
+web_search_toolset = SharedMcpToolset(
+    connection_params=StdioConnectionParams(
+        server_params=StdioServerParameters(
+            command=sys.executable,  # the same Python (and packages) as this app
+            args=[str(Path(__file__).resolve().parent / "mcp_server" / "web_search_server.py")],
+        ),
+        # ADK also applies this to each tool call, so keep it above Tavily's 15 seconds.
+        timeout=20,
+    ),
+    tool_filter=["web_search"],
+)
+
 # The ADK agent itself: model + instruction + tools.
 root_agent = Agent(
     name="doc_agent",
     model="gemini-3.5-flash-lite",
-    instruction=(
-        "You are a helpful assistant that answers questions about uploaded documents.\n"
-        "For any question about the documents, call search_documents first. Answer "
-        "only from the returned chunks, and cite the source file and page after each "
-        "fact, like [file.pdf, p. 12]. The search always returns the closest chunks, "
-        "even when they are unrelated: if none of them answers the question, say you "
-        "could not find it in the documents instead of guessing.\n"
-        "When the user asks what time it is somewhere, call get_current_time with "
-        "the city name."
+    # A function, so the date is always today's: without it, the model searches for old news.
+    instruction=lambda context: (
+        f"Today is {date.today():%B %d, %Y}.\n"
+        "You are a helpful assistant that answers questions using the user's uploaded "
+        "documents and the web.\n"
+        "Choosing tools:\n"
+        "- Questions about the uploaded documents: call search_documents first.\n"
+        "- Recent events, real-time facts, or anything not in the documents: call "
+        "web_search.\n"
+        "- Questions that need both: call both tools.\n"
+        "- What time it is somewhere: call get_current_time with the city name.\n"
+        "Using results:\n"
+        "- Answer only from the tool results. search_documents always returns the "
+        "closest chunks, even when they are unrelated, so check that they really "
+        "answer the question.\n"
+        "- Cite the source after each fact: documents as [file.pdf, p. 12], web pages "
+        "as [title](url).\n"
+        "- When you use both, keep them apart: one part for what the documents say, "
+        "one part for what the web says, each with its own citations.\n"
+        "- Never invent a source. If neither tool finds the answer, or a tool returns "
+        "an error, say so instead of guessing."
     ),
-    tools=[search_documents, get_current_time],
+    tools=[search_documents, get_current_time, web_search_toolset],
 )
 
 # Wrap the agent in an ADK App, then adapt it to the AG-UI protocol.
@@ -81,8 +126,15 @@ adk_app = App(
 )
 ag_ui_agent = ADKAgent.from_app(adk_app, user_id="local_user", use_in_memory_services=True)
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield  # the app runs here
+    await web_search_toolset.shutdown()  # on shutdown: end the MCP server process
+
+
 # FastAPI app with the AG-UI endpoint at POST /ag-ui.
-app = FastAPI(title="doc_agent")
+app = FastAPI(title="doc_agent", lifespan=lifespan)
 add_adk_fastapi_endpoint(app, ag_ui_agent, path="/ag-ui")
 
 # Let the frontend (a different origin) call /upload from the browser.
