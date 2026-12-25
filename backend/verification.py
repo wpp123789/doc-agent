@@ -161,6 +161,8 @@ def safe_fix(quote: str, fix: str) -> str:
     negation: "is not faster" -> "is faster" only removes a word too.
     """
     fix = CITATION.sub("", fix).strip()
+    fix = re.sub(r"^(?:[-*+•]\s+)+", "", fix)  # the draft already has the bullet
+    fix = re.sub(r"\s+(?=[.,;:!?。，；：！？](?:\s|$))", "", fix)  # a space left by a citation
     old = [t[0] for t in _tokens(quote)]
     new = [t[0] for t in _tokens(fix)]
     remaining = iter(old)
@@ -185,12 +187,16 @@ def find_unchecked(draft: str, spans: list[tuple[int, int] | None]) -> list[str]
 
 # --- Entity and number guard --------------------------------------------------
 
-# Capital letters that don't make a name, such as "the Llama Family" or "In 2017".
+# Capitalized words that are not a name together with the next number: "The 8 heads", "Top 5".
 NOT_NAMES = set("""
     a an the this that these those it its they he she we you i in on at by for from to of with
     as and or but if when while since after before between about over under around only both
     all each some many most other another there what which how
     family series model models version architecture paper section table figure note
+    top page step chapter part appendix equation phase bleu rouge score
+    uses has have had is are was were contains includes trained consists employs achieves
+    achieved requires reached scored
+    january february march april may june july august september october november december
 """.split())
 # Lowercase parts that belong to a name: "BERT-base", but not "BERT-based" or "GPT-3-style".
 VARIANTS = {"base", "large", "medium", "small", "mini", "tiny", "nano", "pro", "turbo", "instruct"}
@@ -220,12 +226,13 @@ def _term_tokens(text: str) -> list[str]:
     return tokens
 
 
-def key_terms(claim: str) -> list[str]:
-    """The numbers and names in a claim: "28.4", "GPT-3", "Llama 3", "BERT-base", "EN-DE".
+def key_terms(text: str) -> list[str]:
+    """The checkable terms: "2017", "28.4", "GPT-3", "Llama 3", "BERT", "EN-DE", "BERT-base".
 
-    A normal capitalized word at the start of a sentence is skipped: it may not be a name.
+    Normal capitalized words, like "Transformer" or "Google", are not included: evidence often
+    describes the same thing in other words.
     """
-    text = _normalize(CITATION.sub(lambda m: m[0] if m["code"] else " ", claim))
+    text = _normalize(CITATION.sub(lambda m: m[0] if m["code"] else " ", text))
     terms: list[str] = []
     previous = None  # a capitalized word that a number may belong to: "Llama" in "Llama 3"
     for m in _TERM_WORD.finditer(text):
@@ -241,10 +248,10 @@ def key_terms(claim: str) -> list[str]:
             terms.append(f"{previous[0]} {word}")
             previous = None
             continue
-        is_name = word[0].isupper() and word.casefold() not in NOT_NAMES and len(word) > 1
+        is_name = word[0].isupper() and len(word) > 1 and word.casefold() not in NOT_NAMES
         previous = m if is_name else None
 
-        # Split "English-to-German" and "GPT-3-based" into the parts that matter.
+        # Split "GPT-3-based" and "English-to-German" into the parts that matter.
         groups: list[list[str]] = [[]]
         for part in word.split("-"):
             if part in VARIANTS or re.search(r"\d", part) or part != part.lower():
@@ -253,18 +260,21 @@ def key_terms(claim: str) -> list[str]:
                 groups.append([])
         for group in groups:
             joined = "-".join(group)
-            if joined == joined.lower() and not re.search(r"\d", joined):
-                continue  # only "base" or "large"
-            has_number_and_name = re.search(r"\d", joined) and re.search(r"[^\d.,-]", joined)
-            is_one_name = has_number_and_name or joined.isupper() or VARIANTS & set(group)
+            only_numbers = not re.search(r"[^\d.,-]", joined)  # "2017-2018" is two numbers
+            is_one_name = not only_numbers and (
+                re.search(r"\d", joined) or joined.isupper() or VARIANTS & set(group)
+            )
             for term in [joined] if is_one_name else group:
-                plain = term[1:] == term[1:].lower() and not re.search(r"\d", term)
-                starts = m.start() == 0 or re.search(r"[.!?:]\W*$", text[: m.start()])
-                if term.casefold() in NOT_NAMES or (len(term) == 1 and term.isalpha()):
-                    continue
-                if not (plain and starts and term == word.split("-")[0]):
+                is_acronym = re.match(r"[A-Z]{2,}", term)  # also "LLMs" and "BERT-base"
+                is_acronym = is_acronym and re.fullmatch(r"s?(?:-.*)?", term[is_acronym.end() :])
+                if re.search(r"\d", term) or is_acronym or (term.isupper() and "-" in term):
                     terms.append(term)
     return list(dict.fromkeys(terms))
+
+
+def _numbered_names(text: str) -> list[str]:
+    """Only names with a number: "Llama 3" and "T5", but not "2017" or "175B"."""
+    return [t for t in key_terms(text) if t[0].isalpha() and re.search(r"\d", t)]
 
 
 def _join(tokens: list[str]) -> str:
@@ -285,27 +295,70 @@ def _contains(term: str, tokens: list[str]) -> bool:
     return False
 
 
-def guard_claims(claims: list[Claim], evidence: list[Evidence]) -> tuple[list[dict], list[dict]]:
+def _mask_citations(text: str) -> str:
+    """Blank out citations, to keep the positions but not the parentheses around urls."""
+    return CITATION.sub(lambda m: m[0] if m["code"] else " " * len(m[0]), text)
+
+
+def _close_parenthesis(draft: str, start: int, end: int) -> int:
+    """Move past the ")" of a parenthesis inside the span: a quote ends at its last word."""
+    masked = _mask_citations(draft)
+    opened = len(re.findall(r"[(（]", masked[start:end])) - len(re.findall(r"[)）]", masked[start:end]))
+    for _ in range(opened):
+        closing = re.match(r"[^\w()（）\n]*[)）]", masked[end:])
+        if not closing:
+            break
+        end += closing.end()
+    return end
+
+
+def _remove_parentheticals(text: str, names: list[str]) -> str:
+    """Remove the innermost parentheses around each of the names, and the space before them."""
+    position = 0
+    while m := re.compile(r"[(（][^()（）]*[)）]").search(_mask_citations(text), position):
+        if not set(names) & set(_numbered_names(m[0])):
+            position = m.start() + 1
+            continue
+        before, after = text[: m.start()], text[m.end() :]
+        if not re.match(r"\w", after):  # keep one space, and none before punctuation
+            before = before.rstrip(" ")
+        text, position = before + after, 0
+    return text.strip()
+
+
+def guard_claims(
+    claims: list[Claim], evidence: list[Evidence], draft: str = ""
+) -> tuple[list[dict], list[dict]]:
     """Downgrade claims with a number or name that is not in the evidence they cite.
+
+    The judge may leave a name out of the claim, so names with a number are also checked in the
+    quoted sentence. If such a name is in parentheses, only the parentheses are removed.
 
     Returns the downgrades, and the "eight" / "8" differences. Those are only logged.
     """
     by_id = {e.id: e for e in evidence}
     downgrades, number_words = [], []
+
+    # Not for "the sources don't mention GPT-5": there, a missing name is correct. Not for the
+    # clock (T1) either: "9 PM" is 21:00. The policy handles claims without evidence.
+    checked: list[tuple[Claim, list[str]]] = []
+    by_sentence: dict[tuple, list[str]] = {}
     for claim in claims:
         cited = [by_id[i] for i in claim.evidence_ids if i in by_id]
-        # Not for "the sources don't mention GPT-5": there, a missing name is correct. Not for
-        # the clock (T1) either: "9 PM" is 21:00. The policy handles claims without evidence.
         if (
-            claim.label == "not_supported"
-            or claim.kind == "not_found"
-            or not cited
-            or any(e.id.startswith("T") for e in cited)
+            claim.label != "not_supported"
+            and claim.kind == "fact"
+            and cited
+            and not any(e.id.startswith("T") for e in cited)
         ):
-            continue
-        tokens = [t for e in cited for t in [*_term_tokens(e.title), "|", *_term_tokens(e.text), "|"]]
-        missing = [term for term in key_terms(claim.claim) if not _contains(term, tokens)]
+            tokens = [t for e in cited for text in (e.title, e.text) for t in [*_term_tokens(text), "|"]]
+            checked.append((claim, tokens))
+            # "BERT does X [1] and GPT-4 does Y [2]" is two claims with the same quote. GPT-4
+            # only has to be in the evidence of one of them.
+            by_sentence.setdefault(tuple(words(claim.quote)), []).extend(tokens)
 
+    for claim, tokens in checked:
+        missing = [term for term in key_terms(claim.claim) if not _contains(term, tokens)]
         spelled = [t for t in missing if any(NUMBER_WORDS.get(word) == t for word in tokens)]
         missing = [t for t in missing if t not in spelled]
         in_claim = set(_term_tokens(claim.claim))
@@ -313,11 +366,34 @@ def guard_claims(claims: list[Claim], evidence: list[Evidence]) -> tuple[list[di
                     if word in in_claim and word not in tokens and digit in tokens]
         if spelled:
             number_words.append({"claim": claim.claim, "terms": spelled})
-        if missing:
+
+        # The text that would stay in the answer: the judge's fix, or else the whole sentence.
+        if claim.label == "partially_supported":
+            text = safe_fix(claim.quote, claim.fix)
+        elif span := find_quote(claim.quote, draft):  # from the draft, to keep its markdown
+            text = draft[span[0] : _close_parenthesis(draft, *span)]
+        else:
+            text = claim.quote
+        sentence_tokens = by_sentence[tuple(words(claim.quote))]
+        names = [n for n in _numbered_names(text) if not _contains(n, sentence_tokens)]
+        if not missing and not names:
+            continue
+
+        shorter = safe_fix(claim.quote, _remove_parentheticals(text, names)) if names else ""
+        left = _term_tokens(shorter)
+        if shorter and not any(_contains(term, left) for term in names) and not any(
+            _contains(term, left) or not _contains(term, _term_tokens(text)) for term in missing
+        ):
+            claim.label, claim.fix = "partially_supported", shorter
+            guard_fix = "removed_parenthetical"
+        else:
+            keeps_missing = any(_contains(t, _term_tokens(text)) for t in missing + names)
+            if claim.label == "supported" or keeps_missing:
+                claim.fix = ""
             claim.label = "not_supported"
-            if any(_contains(term, _term_tokens(claim.fix)) for term in missing):
-                claim.fix = ""  # the judge's fix keeps the missing term
-            downgrades.append({"claim": claim.claim, "missing_terms": missing})
+            guard_fix = "judge_fix" if safe_fix(claim.quote, claim.fix) else "removed_sentence"
+        downgrades.append({"claim": claim.claim, "missing_terms": list(dict.fromkeys(missing + names)),
+                           "guard_fix": guard_fix})
     return downgrades, number_words
 
 
@@ -429,10 +505,10 @@ def apply_policy(
         if len(options) == 1 and "" not in options and not overlaps:
             # Keep the citations that were inside the sentence.
             inside = [c.replacement for c in citations if start <= c.start < end and c.replacement]
-            fix = options.pop().rstrip(".。")
+            fix = options.pop().rstrip(".。 ")
             if draft[start:end].lstrip("*_\"'“‘(")[0].isupper():
                 fix = fix[0].upper() + fix[1:]
-            edits.append((start, end, " ".join([fix, *inside])))
+            edits.append((start, _close_parenthesis(draft, start, end), " ".join([fix, *inside])))
         else:  # no safe fix, or fixes that disagree: remove the whole sentence
             removed.append((start, _sentence_end(draft, end)))
     for start, end in sorted(removed):  # merge overlapping parts, so no text is cut twice
@@ -492,7 +568,7 @@ async def verify(question: str, draft: str, evidence: list[Evidence], tools: lis
         else:
             citations = check_citations(draft, evidence)
             claims = await judge_claims(question, draft, evidence)
-            downgrades, number_words = guard_claims(claims, evidence)
+            downgrades, number_words = guard_claims(claims, evidence, draft)
             result = apply_policy(draft, claims, citations, evidence)
             result.guard_downgrades, result.guard_number_words = downgrades, number_words
         return result

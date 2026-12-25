@@ -98,7 +98,8 @@ it is needed, and stops it when the backend shuts down.
 2. **Claim check** (one LLM call): splits the draft into claims and labels each one
    `supported`, `partially_supported` or `not_supported`, with evidence ids.
 3. **Guard** (code): a claim whose numbers or names (`28.4`, `GPT-3`) are not in the evidence it
-   cites becomes `not_supported`, whatever the LLM said.
+   cites becomes `not_supported`, whatever the LLM said. Names with a number are also checked in the
+   draft sentence; if one is only an example in parentheses, just the parentheses are removed.
 4. **Policy** (code): return the answer, remove what isn't supported, or abstain.
 
 The draft never reaches the browser: the chat shows a status until the final answer is ready.
