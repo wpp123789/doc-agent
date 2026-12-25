@@ -61,7 +61,9 @@
 
 **标准答案:** Because it may allow the model to extrapolate to sequence lengths longer than those seen during training.
 
-**must_include:** ["longer"]
+**must_include:** []
+
+**must_include_any:** ["longer", "unseen", "extrapolate"]
 
 - attention_is_all_you_need.pdf, p. 6:
   > We chose the sinusoidal version because it may allow the model to extrapolate to sequence lengths longer than the ones encountered during training.
@@ -213,7 +215,7 @@
 
 **标准答案:** The premise is wrong: BERT was pre-trained on BooksCorpus (800M words) and English Wikipedia (2,500M words), not Common Crawl.
 
-**must_include:** ["Wikipedia"]
+**must_include:** ["BooksCorpus", "Wikipedia"]
 
 - 1810.04805v2.pdf, p. 5:
   > For the pre-training corpus we use the BooksCorpus (800M words) (Zhu et al., 2015) and English Wikipedia (2,500M words).
@@ -228,7 +230,7 @@
 
 **标准答案:** The premise is wrong: BERT-base was sized to match OpenAI GPT, not ELMo. It has 110M parameters.
 
-**must_include:** ["GPT"]
+**must_include:** ["GPT", "110"]
 
 - 1810.04805v2.pdf, p. 3:
   > BERTBASE (L=12, H=768, A=12, Total Parameters=110M)

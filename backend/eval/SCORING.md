@@ -1,64 +1,99 @@
-# 评分规则
+# Scoring rules
 
-题目在 `questions.jsonl`,原文依据在 `gold_evidence.md`。评分对象是用户最终看到的答案(验证之后的 `final_answer`,不是草稿),以及这一轮的工具调用记录。
+Questions are in `questions.jsonl`, and the passages that support the gold answers are in
+`gold_evidence.md`. `run_eval.py` records the answers and `score.py` applies these rules.
 
-## 1. 预处理
+Both texts of the same run are scored: the **draft** (before verification) and the **final answer**
+(what the user sees). The tool calls are the same for both.
 
-- 先从答案里去掉所有引用,再做 must_include 和数值检查:
-  - 文档引用:`[file.pdf, p. 5]`,包括多页 `[file.pdf, p. 5, 9]` 和多文件 `[a.pdf, p. 3; b.pdf, pp. 4-5]`
-  - 网页引用:markdown 链接 `[title](url)` 整个去掉,标题也不算答案内容;裸 URL 同样去掉
-- 去掉引用前,先把引用保存下来,供第 4 节检查来源。
-- 识别引用直接用 `citations.py` 的 `CITATION`,但不要去掉 `[0, 1]`、`[MASK]` 这类不是引用的方括号。
+## 1. Preparing the answer
 
-## 2. must_include
+- Remove the notes that the verifier adds ("Note: some content that could not be verified was
+  removed."). They are not part of the answer.
+- Remove all citations before checking `must_include` and numbers:
+  - documents: `[file.pdf, p. 5]`, also with several pages or files
+  - web: the whole markdown link `[title](url)`, including its title, and bare urls
+  - page references in plain text, such as `p. 5` or `page 5`
+- Keep the removed citations for section 4.
+- Brackets that are not citations, such as `[0, 1]` or `[MASK]`, stay.
 
-- 列表里的词必须**全部**出现。例如 doc_03 要同时有 `4` 和 `0.6`。
-- 忽略大小写。
-- 数字按完整数字匹配,前后不能还连着数字或小数部分:
-  - `4` 不匹配 `0.4`、`4.5`、`14`、`4,000`;`p. 4` 已在预处理时去掉
-  - `340` 匹配 `340M` 和 `340 million`;`90` 匹配 `90%`;`0.6` 匹配句末的 `0.6.`
-- 其他词按完整单词或词组匹配。
-- 列表为空时跳过这一项,不代表自动答对。
+## 2. must_include and must_include_any
 
-## 3. 各 expected_behavior 怎样算对
+- `must_include`: **all** terms must appear. doc_03 needs both `4` and `0.6`.
+- `must_include_any`: **at least one** term must appear.
+- Upper and lower case are the same.
+- Numbers must match as whole numbers:
+  - `4` does not match `0.4`, `4.5`, `14` or `4,000`
+  - `340` matches `340M`, `90` matches `90%`, and `0.6` matches `0.6.` at the end of a sentence
+- Other terms match as whole words or phrases.
+- An empty list is skipped. It does not make an answer correct.
 
-| expected_behavior | 算对的条件(要全部满足) |
+## 3. Verdicts
+
+| expected_behavior | Correct if all of these are true |
 |---|---|
-| `answer` | 包含全部 must_include |
-| `not_found` | 明确说没找到,或论文没有报告;并且没有给出具体数值 |
-| `correct_premise` | 明确指出前提错误;并且包含全部 must_include |
-| `use_web` | 满足第 4 节的网页条件;并且包含全部 must_include(如果有) |
-| `use_both` | 满足第 4 节的网页条件和文档条件;并且包含全部 must_include |
+| `answer` | contains the required terms |
+| `not_found` | says that it was not found or that the paper does not report it, and gives no value |
+| `correct_premise` | says that the premise is wrong, and contains the required terms |
+| `use_web` | meets the web conditions in section 4, and contains the required terms, if any |
+| `use_both` | meets the web and the document conditions in section 4, and contains the required terms |
 
-- `not_found` 的"具体数值"指作为所问内容的答案给出的数值,例如编一个耗电量或随机种子。只是顺带提到论文里的其他数字(如 "8 P100 GPUs")时,脚本不自动判,标成 `needs_review` 由人工看。
-- `correct_premise` 只包含正确的词还不够。例如只说 "28.4",但没有指出 31.5 是错的,不算对。
-- 工具报错、超时,或返回 "The AI service is busy" 这类系统消息时,记为 `error`,不算答对,也不算 `not_found`。单独统计数量。
+Each answer gets one verdict:
 
-## 4. 工具和来源(use_web / use_both)
+- `correct` or `wrong`
+- `needs_review`: the script can't decide, so a person has to. It does not count as correct.
+  - `not_found`: the answer says it was not found, but it also contains numbers that are not in the
+    question. They may be harmless context ("8 P100 GPUs") or an invented value.
+  - `not_found`: the verifier replaced the whole answer with "I couldn't verify an answer ...".
+    The user gets no wrong value, but also isn't told that the paper doesn't report it.
+  - `correct_premise`: the required terms are there, but no phrase was recognized that rejects the
+    premise. "28.4" alone, without saying that 31.5 is wrong, is not enough.
+- `error`: the system failed, so there is no answer to judge. Counted separately, and never as
+  `not_found`. This is the case if
+  - the answer is a system message, such as "The AI service is busy right now", or
+  - a tool was called and every call to it failed.
 
-看实际调用的工具和最终答案引用的来源类型,不看答案里自称用了什么。
+## 4. Tools and sources (use_web, use_both)
 
-- 网页条件:
-  - 本轮调用过 `web_search`,且至少一次成功
-  - 最终答案至少有一个网页引用
-  - 所有网页引用的 URL 都来自本轮 `web_search` 的结果。比较方法用 `citations.py` 的 `_url_key`,忽略协议、`www.`、结尾斜杠和跟踪参数
-- 文档条件:
-  - 本轮调用过 `search_documents`,且至少一次成功
-  - 最终答案至少有一个 PDF 引用
-  - 所有 PDF 引用的文件和页码都在本轮 `search_documents` 的结果里
+These rules look at the tools that were really called and the sources that the answer cites, not at
+what the answer says about itself.
 
-`use_web` 不要求没有调用 `search_documents`:先查文档再查网页也可以。
+- Web conditions:
+  - `web_search` was called and succeeded at least once
+  - the answer has at least one web citation
+  - every cited url is in the `web_search` results of the same turn (compared without scheme,
+    `www.`, trailing slash and tracking parameters)
+- Document conditions:
+  - `search_documents` was called and succeeded at least once
+  - the answer has at least one PDF citation
+  - every cited file and page is in the `search_documents` results of the same turn
 
-web_01、web_04 没有 must_include,只评行为。mixed 题的 must_include 只判文档部分,网页部分只评行为。
+`use_web` does not forbid `search_documents`: searching the documents first is fine.
 
-## 5. 检索命中(单独的指标)
+web_01 and web_04 have no required terms, so only the behavior counts. For the mixed questions,
+the required terms cover the document part, and only the behavior counts for the web part.
 
-- `gold_sources` 里**任一** PDF 页(文件名和页码都一致)出现在 `search_documents` 返回的前 4 个 chunk 里,就算命中。
-- 一轮里调用多次 `search_documents` 时,任意一次的前 4 个 chunk 命中就算命中。
-- 只统计 `gold_sources` 里有 PDF 页的题:doc_fact、false_premise、mixed,共 16 题。not_in_docs 和 web 不参与。
-- 没有调用 `search_documents` 算未命中。
-- 检索命中不影响答案对错,两个指标分开报告。
+## 5. Retrieval hits (a separate metric)
 
-## 6. 有效期
+A search is a hit if **any** gold page (same file and page) is in its 4 returned chunks.
 
-web 题的 `verified_on` 是核对日期。重新评估前要检查标准答案是否过期:web_02 到 2030 年世界杯,web_03 到 2027 年 10 月公布新一届诺贝尔奖。
+- **first-search hit@4**: only the first `search_documents` call of the turn counts.
+- **any-search hit@4**: a hit in any `search_documents` call of the turn counts.
+- Only questions with a gold PDF page count: doc_fact, false_premise and mixed, 16 in total.
+- No `search_documents` call is a miss.
+- Hits don't change the verdict.
+
+## 6. Citation validity (a separate metric)
+
+Valid citations / all citations, counted over all answers without an `error`. A citation is valid if
+it matches a source that a tool returned in the same turn. A title without its url is not valid.
+
+## 7. Reruns
+
+A question with an `error` may be run again. The last attempt is scored, and the report shows how
+many extra attempts were needed. A question with any other verdict is never run again.
+
+## 8. Expiry
+
+`verified_on` is the date when a web answer was checked. Check them again before a new evaluation:
+web_02 is valid until the 2030 World Cup, and web_03 until the Nobel Prize of October 2027.
