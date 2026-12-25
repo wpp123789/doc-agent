@@ -3,7 +3,9 @@
 Run with:  uvicorn agent:app --reload --port 8000
 """
 
+import asyncio
 import logging
+import os
 import shutil
 import sys
 import tempfile
@@ -15,7 +17,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from google.adk.agents import Agent
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.apps import App, ResumabilityConfig
 from google.adk.tools.mcp_tool import McpToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
@@ -23,11 +25,16 @@ from mcp import StdioServerParameters
 from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
 from pypdf.errors import PyPdfError
 
-from rag import ingest_pdf, search_documents
+import rag
+from models import reliable_model
+from verified_agent import VerifiedAgent
 
 # Load GOOGLE_API_KEY (and anything else) from backend/.env.
 load_dotenv()
 logger = logging.getLogger(__name__)
+
+# Set VERIFY_ANSWERS=false in backend/.env to get answers without verification.
+VERIFY_ANSWERS = os.getenv("VERIFY_ANSWERS", "true").strip().lower() != "false"
 
 # A few cities the demo tool knows about, mapped to IANA time zones.
 CITY_TIMEZONES = {
@@ -59,6 +66,14 @@ def get_current_time(city: str) -> dict:
         }
     now = datetime.now(ZoneInfo(tz_name))
     return {"status": "success", "city": city, "time": now.strftime("%Y-%m-%d %H:%M:%S %Z")}
+
+
+async def search_documents(query: str) -> dict:
+    # In a thread, so a slow search doesn't block the status updates and the turn's time limit.
+    return await asyncio.to_thread(rag.search_documents, query)
+
+
+search_documents.__doc__ = rag.search_documents.__doc__  # the model reads this
 
 
 class SharedMcpToolset(McpToolset):
@@ -117,8 +132,9 @@ Citation rules:
    url. Remove tracking parameters from urls.
 10. When you use both tools, keep the document part and the web part apart,
     each with its own citations.
-11. Only cite sources that a tool actually returned in this conversation.
-    Never invent a source or a url.
+11. Only cite sources that a tool returned for the current question. Never
+    invent a source or a url. For a follow-up question, search again instead
+    of relying on earlier answers.
 12. If neither tool finds the answer, say you could not find it.
 
 Style:
@@ -127,10 +143,11 @@ Style:
 Today's date is {today}.
 """
 
-# The ADK agent itself: model + instruction + tools.
-root_agent = Agent(
+# The ADK agent itself: model + instruction + tools, plus the verification step.
+root_agent = VerifiedAgent(
     name="doc_agent",
-    model="gemini-3.5-flash-lite",
+    model=reliable_model,
+    verify_answers=VERIFY_ANSWERS,
     # A function, so the date is always today's: without it, the model searches for old news.
     instruction=lambda context: INSTRUCTION.format(today=f"{date.today():%B %d, %Y}"),
     tools=[search_documents, get_current_time, web_search_toolset],
@@ -142,7 +159,15 @@ adk_app = App(
     root_agent=root_agent,
     resumability_config=ResumabilityConfig(is_resumable=True),
 )
-ag_ui_agent = ADKAgent.from_app(adk_app, user_id="local_user", use_in_memory_services=True)
+ag_ui_agent = ADKAgent.from_app(
+    adk_app,
+    user_id="local_user",
+    use_in_memory_services=True,
+    # A draft must not be shown before it is verified, so only stream text without verification.
+    run_config_factory=lambda _: RunConfig(
+        streaming_mode=StreamingMode.NONE if VERIFY_ANSWERS else StreamingMode.SSE
+    ),
+)
 
 
 @asynccontextmanager
@@ -177,7 +202,7 @@ def upload(file: UploadFile) -> dict:
         with path.open("wb") as out:
             shutil.copyfileobj(file.file, out)
         try:
-            chunks = ingest_pdf(str(path), source=name)
+            chunks = rag.ingest_pdf(str(path), source=name)
         except PyPdfError:
             raise HTTPException(400, "This file is not a readable PDF.")
         except ValueError as e:  # e.g. a PDF without text

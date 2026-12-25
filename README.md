@@ -13,6 +13,9 @@ A document Q&A agent, built as a portfolio project.
 - **Web search:** our own [MCP](https://modelcontextprotocol.io) server, which calls the
   [Tavily](https://tavily.com) Search API.
 
+- **Verification:** every answer is checked against its sources before it is shown. See
+  [Answer verification](#answer-verification).
+
 The agent has three tools:
 
 | Tool | What it does | How it is connected |
@@ -29,6 +32,11 @@ Built by following the official guide: https://adk.dev/integrations/copilotkit/
 doc-agent/
 ├── backend/
 │   ├── agent.py            # ADK agent + FastAPI app with the /ag-ui and /upload endpoints
+│   ├── models.py           # Gemini with retries and a fallback model
+│   ├── verified_agent.py   # ADK agent that verifies, shows its status, limits the time
+│   ├── verification.py     # claim check (LLM judge), guard, policy and log
+│   ├── citations.py        # evidence and citation check (plain code)
+│   ├── tests/              # offline tests, no API keys needed
 │   ├── rag.py              # PDF ingestion and the search_documents tool
 │   ├── ingest.py           # command line: ingest one PDF
 │   ├── mcp_server/web_search_server.py  # MCP server with the web_search tool
@@ -41,6 +49,7 @@ doc-agent/
 │   │   ├── providers.tsx   # <CopilotKit> provider
 │   │   ├── layout.tsx      # root layout, wraps the app in Providers
 │   │   ├── page.tsx        # upload bar + full-height CopilotChat
+│   │   ├── agent-status.tsx  # "Searching..." status and "Verified: 4/4 claims" badge
 │   │   ├── upload-button.tsx  # "Upload PDF" button
 │   │   └── globals.css     # Tailwind
 │   ├── package.json
@@ -81,6 +90,28 @@ The AG-UI endpoint is now at `http://localhost:8000/ag-ui`, and PDF upload is at
 
 You don't start the MCP server yourself: the agent runs it as a subprocess the first time
 it is needed, and stops it when the backend shuts down.
+
+## Answer verification
+
+1. **Citation check** (code): every `[file.pdf, p. N]` and `[title](url)` must match a source
+   that a tool returned for this question. A title without a url is turned into a link.
+2. **Claim check** (one LLM call): splits the draft into claims and labels each one
+   `supported`, `partially_supported` or `not_supported`, with evidence ids.
+3. **Guard** (code): a claim whose numbers or names (`28.4`, `GPT-3`) are not in the evidence it
+   cites becomes `not_supported`, whatever the LLM said.
+4. **Policy** (code): return the answer, remove what isn't supported, or abstain.
+
+The draft never reaches the browser: the chat shows a status until the final answer is ready.
+Each result is one JSON line in `backend/logs/verification.jsonl`. Set `VERIFY_ANSWERS=false` in
+`backend/.env` and restart the backend to turn verification off.
+
+A question takes at most 55 seconds (`TURN_TIMEOUT_SECONDS`), then the user gets a "busy" message.
+
+Run the offline tests from `backend/`:
+
+```bash
+python -m unittest discover tests
+```
 
 ## Test the MCP server on its own
 
