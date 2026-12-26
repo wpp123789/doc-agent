@@ -5,6 +5,7 @@ Run from backend/ with:  python -m unittest discover tests
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -413,15 +414,39 @@ class ClaimCheckTest(OfflineCase):
         self.assertEqual(entry["claims"][0]["evidence_ids"], ["D1"])
         self.assertEqual((entry["action"], entry["question"]), ("verified", "How many?"))
 
-    async def test_guard_overrules_the_judge_and_is_logged(self):
+    async def verify_with_guard(self, mode):
+        """The judge accepts "900 GPUs", which is not in the evidence. mode None: not set."""
         text = "It was trained on 900 GPUs"
         self.mock_judge(judgement(claim("The base model uses 8 heads"),
                                   claim(text, ids=("D2",), main=False)))
-        result = await verification.verify("q", f"{HEADS} {GPUS}", EVIDENCE, ["search_documents"])
-        self.assertEqual(result.answer, f"{HEADS}\n\n{verification.REMOVED_NOTE}")
-        self.assertEqual(self.log()[0]["guard_downgrades"],
+        with patch.dict(os.environ, {"GUARD_MODE": mode} if mode else {}):
+            if not mode:
+                os.environ.pop("GUARD_MODE", None)
+            result = await verification.verify("q", f"{HEADS} {GPUS}", EVIDENCE, ["search_documents"])
+        entry = self.log()[-1]
+        self.assertEqual(entry["guard_downgrades"],  # logged in both modes
                          [{"claim": text, "missing_terms": ["900", "GPUs"],
                            "guard_fix": "removed_sentence"}])
+        return result, entry
+
+    async def test_guard_only_logs_by_default(self):
+        for mode in (None, "log", " LOG "):
+            result, entry = await self.verify_with_guard(mode)
+            self.assertEqual((result.action, result.answer), ("verified", f"{HEADS} {GPUS}"))
+            self.assertEqual([c["label"] for c in entry["claims"]], ["supported", "supported"])
+            self.assertEqual(result.summary()["supported"], 2)
+            self.assertEqual(entry["guard_mode"], "log")
+
+    async def test_unknown_guard_mode_only_logs(self):
+        with self.assertLogs(verification.logger, "WARNING"):
+            result, _ = await self.verify_with_guard("enforced")
+        self.assertEqual(result.action, "verified")
+
+    async def test_enforced_guard_overrules_the_judge(self):
+        result, entry = await self.verify_with_guard("enforce")
+        self.assertEqual(result.answer, f"{HEADS}\n\n{verification.REMOVED_NOTE}")
+        self.assertEqual(entry["claims"][1]["label"], "not_supported")
+        self.assertEqual(entry["guard_mode"], "enforce")
 
     async def test_invalid_json_is_asked_once_more(self):
         judge = self.mock_judge('{"claims": [{"claim": 1}]}', judgement())

@@ -97,14 +97,18 @@ it is needed, and stops it when the backend shuts down.
    that a tool returned for this question. A title without a url is turned into a link.
 2. **Claim check** (one LLM call): splits the draft into claims and labels each one
    `supported`, `partially_supported` or `not_supported`, with evidence ids.
-3. **Guard** (code): a claim whose numbers or names (`28.4`, `GPT-3`) are not in the evidence it
-   cites becomes `not_supported`, whatever the LLM said. Names with a number are also checked in the
-   draft sentence; if one is only an example in parentheses, just the parentheses are removed.
+3. **Guard** (code): looks for claims whose numbers or names (`28.4`, `GPT-3`) are not in the
+   evidence they cite. Names with a number are also checked in the draft sentence. By default it
+   only logs what it finds and never changes the answer, because it removed more correct claims than
+   wrong ones in the [baseline evaluation](backend/eval/BASELINE.md). With `GUARD_MODE=enforce`,
+   such a claim becomes `not_supported`, whatever the LLM said; if the name is only an example in
+   parentheses, just the parentheses are removed.
 4. **Policy** (code): return the answer, remove what isn't supported, or abstain.
 
 The draft never reaches the browser: the chat shows a status until the final answer is ready.
 Each result is one JSON line in `backend/logs/verification.jsonl`. Set `VERIFY_ANSWERS=false` in
-`backend/.env` and restart the backend to turn verification off.
+`backend/.env` and restart the backend to turn verification off. `GUARD_MODE` (`log` or `enforce`)
+is set in the same file.
 
 A question takes at most 55 seconds (`TURN_TIMEOUT_SECONDS`), then the user gets a "busy" message.
 

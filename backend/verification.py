@@ -3,11 +3,13 @@
 1. citation check (code, in citations.py): does every citation match a source?
 2. claim check (LLM judge): does the evidence support every claim?
 3. guard (code): are the claim's numbers and names really in the evidence it cites?
+   By default it only logs what it finds: see guard_mode().
 4. policy (code): keep, correct or abstain.
 """
 
 import json
 import logging
+import os
 import re
 import time
 import unicodedata
@@ -326,6 +328,18 @@ def _remove_parentheticals(text: str, names: list[str]) -> str:
     return text.strip()
 
 
+def guard_mode() -> str:
+    """"log": only log what the guard would downgrade. "enforce": really downgrade it.
+
+    Read on every call, because agent.py loads .env after importing this module.
+    """
+    mode = os.getenv("GUARD_MODE", "log").strip().lower()
+    if mode not in ("log", "enforce"):
+        logger.warning("Unknown GUARD_MODE %r: using log", mode)
+        return "log"
+    return mode
+
+
 def guard_claims(
     claims: list[Claim], evidence: list[Evidence], draft: str = ""
 ) -> tuple[list[dict], list[dict]]:
@@ -411,7 +425,7 @@ class Result:
     citations: list[Citation] = field(default_factory=list)
     quotes_not_found: list[str] = field(default_factory=list)
     unchecked: list[str] = field(default_factory=list)  # sentences the judge skipped
-    guard_downgrades: list[dict] = field(default_factory=list)
+    guard_downgrades: list[dict] = field(default_factory=list)  # only applied if enforced
     guard_number_words: list[dict] = field(default_factory=list)  # "eight" / "8": only logged
 
     def summary(self) -> dict:
@@ -568,7 +582,10 @@ async def verify(question: str, draft: str, evidence: list[Evidence], tools: lis
         else:
             citations = check_citations(draft, evidence)
             claims = await judge_claims(question, draft, evidence)
-            downgrades, number_words = guard_claims(claims, evidence, draft)
+            # guard_claims() changes the claims, so give it copies if it should only log.
+            enforce = guard_mode() == "enforce"
+            guarded = claims if enforce else [c.model_copy() for c in claims]
+            downgrades, number_words = guard_claims(guarded, evidence, draft)
             result = apply_policy(draft, claims, citations, evidence)
             result.guard_downgrades, result.guard_number_words = downgrades, number_words
         return result
@@ -585,6 +602,7 @@ def _log(question, draft, evidence, tools, result: Result, seconds: float) -> No
         "action": result.action,
         "reason": result.reason,
         "claims": [c.model_dump() for c in result.claims],
+        "guard_mode": guard_mode(),
         "guard_downgrades": result.guard_downgrades,
         "guard_number_words": result.guard_number_words,
         "citation_problems": [

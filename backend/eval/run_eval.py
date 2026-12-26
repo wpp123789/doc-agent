@@ -238,6 +238,7 @@ async def main() -> None:
                     "attempt": attempt,
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "commit": commit,
+                    "guard_mode": verification.guard_mode(),
                     "question_hash": hashlib.sha256(json.dumps(question).encode()).hexdigest()[:12],
                 }
                 with RAW.open("a", encoding="utf-8") as f:
