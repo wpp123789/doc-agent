@@ -133,13 +133,71 @@ class QuoteTest(unittest.TestCase):
         self.assertIsNotNone(find_quote("模型有8个头", "基础模型有 8 个头。"))
 
     def test_fix_may_only_remove(self):
-        quote = "BERT was released in 2018 by Google."
+        quote = "In 2018, BERT was released by Google."
         self.assertEqual(safe_fix(quote, "BERT was released by Google."),
                          "BERT was released by Google.")
-        self.assertEqual(safe_fix(quote, "BERT was released in 2019 by Google."), "")
+        self.assertEqual(safe_fix(quote, "In 2019, BERT was released by Google."), "")
         self.assertEqual(safe_fix(quote, "Google released BERT."), "")  # changed order
         self.assertEqual(safe_fix("It is not faster.", "It is faster."), "")  # lost negation
         self.assertEqual(safe_fix("It isn't faster.", "It is faster."), "")
+
+    def test_fix_that_leaves_a_gap_is_not_used(self):
+        for quote, fix in [
+            # stress_04
+            ("The Transformer authors used a beam search with a beam size of 6 for the machine"
+             " translation experiments.",
+             "The Transformer authors used a beam search with a beam size of for the machine"
+             " translation experiments."),
+            ("It used a beam size of 6, and a penalty of 0.6.",
+             "It used a beam size of, and a penalty of 0.6."),
+            ("The authors used Adam and SGD.", "The authors SGD."),
+            ("The gap between BERT and GPT is 3.", "The gap between BERT is 3."),
+            ("The score was: 5.", "The score was:"),
+            ("It was awarded to John M. Martinis, and others.", "It was awarded to John M, and others."),
+            ("The model uses 8 heads (h = 8) and 6 layers.", "The model uses 8 layers."),
+            ("基础模型有8个头。", "基础模型有个头。"),
+        ]:
+            with self.subTest(fix):
+                self.assertEqual(safe_fix(quote, fix), "")
+
+    def test_fix_without_subject_or_verb_is_not_used(self):
+        rest = ("with specific parameters (beta_1 = 0.9, beta_2 = 0.98, and epsilon = 10^-9) alongside"
+                " a custom learning rate schedule that featured a linear warmup phase followed by a"
+                " proportional decrease to the inverse square root of the step number.")
+        for quote, fix in [
+            (f"Instead, they used the RMSProp optimizer {rest}", rest),  # stress_18
+            (f"Instead, they used the RMSProp optimizer, {rest}", rest),  # also with a comma
+            ("In 2017, the authors used Adam, with warmup.", "In 2017, with warmup."),
+            ("The authors, in 2017, trained BERT.", "The authors, in 2017."),
+            ("The authors, in 2017, trained BERT.", "In 2017, trained BERT."),
+        ]:
+            with self.subTest(fix):
+                self.assertEqual(safe_fix(quote, fix), "")
+
+    def test_fix_without_a_whole_part_is_used(self):
+        for quote, fix in [
+            # A parenthesis
+            ("NeurIPS (NIPS 2016) was held in Long Beach.", "NeurIPS was held in Long Beach."),
+            ("**Llama** (Meta) – Popular models (such as Llama 3) for chat",
+             "**Llama** (Meta) – Popular models for chat"),
+            ("Models that use attention (such as grouped-query attention)", "Models that use attention"),
+            # A list item: first, in the middle, last
+            ("BERT and T5 are models.", "T5 are models."),
+            ("BERT, GPT-2 and T5 are models.", "BERT and T5 are models."),
+            ("It was tested on QNLI, MNLI, and SQuAD.", "It was tested on QNLI, and SQuAD."),
+            ("It was trained on BooksCorpus (800M words) and Wikipedia (2,500M words).",
+             "It was trained on BooksCorpus (800M words)."),
+            # A clause
+            ("The models were trained for 3.5 days, using mixed precision.",
+             "The models were trained for 3.5 days."),
+            ("BERT, which has 24 layers, was released by Google.", "BERT was released by Google."),
+            ("BERT has 110M parameters and takes up 440 MB.", "BERT has 110M parameters."),
+            ("The model is fast because it uses attention.", "The model is fast."),
+            ("The paper has 9 authors, and it was published in 2017.", "It was published in 2017."),
+            ("基础模型有8个头，训练了12小时。", "基础模型有8个头。"),
+        ]:
+            with self.subTest(quote):
+                self.assertEqual(safe_fix(quote, fix), fix)
 
 
 class PolicyTest(unittest.TestCase):
@@ -168,16 +226,22 @@ class PolicyTest(unittest.TestCase):
         self.assertTrue(result.answer.startswith("- **Known models:**\n  - BERT is one\n\nBye."))
 
     def test_partial_claim_is_rewritten_and_keeps_its_citation(self):
-        draft = "The base model uses 8 fast heads [paper.pdf, p. 4]."
-        result = policy(draft, [claim("The base model uses 8 fast heads", "partially_supported",
+        draft = "The base model uses 8 heads, which are fast [paper.pdf, p. 4]."
+        result = policy(draft, [claim("The base model uses 8 heads, which are fast", "partially_supported",
                                       fix="The base model uses 8 heads.")])
         self.assertTrue(result.answer.startswith(HEADS))
 
     def test_fix_with_a_bullet_and_a_citation_leaves_no_extra_characters(self):
-        draft = "* **Base** has 8 fast heads [paper.pdf, p. 4]."
+        draft = "* **Base** has 8 heads (very fast) [paper.pdf, p. 4]."
         result = policy(draft, [claim(draft, "partially_supported",
                                       fix="* **Base** has 8 heads [paper.pdf, p. 4].")])
         self.assertTrue(result.answer.startswith("* **Base** has 8 heads [paper.pdf, p. 4].\n"))
+
+    def test_sentence_is_removed_if_the_fix_would_leave_a_gap(self):
+        text = "It was trained for 12 hours on 900 GPUs"
+        bad = claim(text, "partially_supported", main=False, fix="It was trained for 12 hours on GPUs")
+        result = policy(f"{HEADS} {text} [paper.pdf, p. 7].", [claim("The base model uses 8 heads"), bad])
+        self.assertEqual(result.answer, f"{HEADS}\n\n{verification.REMOVED_NOTE}")
 
     def test_fix_that_adds_facts_is_not_used(self):
         bad = claim("It was trained on 900 GPUs", "partially_supported", main=False,

@@ -5,6 +5,7 @@
 3. policy (code): keep, correct or abstain.
 """
 
+import itertools
 import json
 import logging
 import re
@@ -123,14 +124,18 @@ async def judge_claims(question: str, draft: str, evidence: list[Evidence]) -> l
 # --- Finding a quote in the draft ---------------------------------------------
 
 
+def _mask_citations(text: str) -> str:
+    """Blank out citations, to keep the positions but not the parentheses around urls."""
+    return CITATION.sub(lambda m: m[0] if m["code"] else " " * len(m[0]), text)
+
+
 def _tokens(text: str) -> list[tuple[str, int, int]]:
     """Words with their positions, skipping citations.
 
     Comparing words only means that spaces, punctuation and markdown don't matter.
     Chinese, Japanese and Korean have no spaces, so each character is one word.
     """
-    # Blank out citations with spaces of the same length, to keep the positions.
-    masked = CITATION.sub(lambda m: m[0] if m["code"] else " " * len(m[0]), text)
+    masked = _mask_citations(text)
     pattern = r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]|[^\W_\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+"
     return [("".join(words(m[0])), m.start(), m.end()) for m in re.finditer(pattern, masked)]
 
@@ -152,21 +157,147 @@ NEGATIONS = {"not", "no", "never", "without", "cannot", "nor", "neither", "none"
              "不", "没", "无", "非", "未"}
 
 
+# Simple word lists for English, to tell a whole sentence from a fragment without a parser.
+CONJUNCTIONS = {"and", "or"}
+REASONS = {"because", "while", "although", "though", "whereas", "since"}
+SUBORDINATORS = REASONS | set("which who whose where when if unless until after before as that than".split())
+PREPOSITIONS = set("""in on at by for from with without to of over under during through alongside
+    including using between across via""".split())
+VERBS = set("""
+    is are was were has have had does do did can could may might will would should must
+    use uses used contain contains achieve achieves reach reaches include includes consist consists
+    beat beats support supports provide provides require requires run runs ran show shows report
+    reports state states say says said note notes take takes took hold holds held give gives gave
+    get gets got make makes made win wins won lose loses lost lead leads led build builds built
+    began became cost costs remain remains rely relies employ employs apply applies train trains
+    score scores work works outperform outperforms
+""".split())
+
+
+PARENTHESIS = re.compile(r"\s*[(（][^()（）]*[)）]\W*")
+
+
+def _is_verb(word: str) -> bool:
+    return word in VERBS or (
+        len(word) > 4 and word.endswith("ed") and word not in {"speed", "indeed", "hundred"})
+
+
+def _has_main_clause(text: str) -> bool:
+    """True if a part between commas has a subject and a verb. "with a rate that fell" has not."""
+    text = re.sub(r"[(（][^()（）]*[)）]", " ", _mask_citations(text))
+    for part in re.split(r"[,;:](?=\s)|\s[-–]\s|—", text):
+        tokens = [t[0] for t in _tokens(part)]
+        while tokens and tokens[0] in CONJUNCTIONS | {"but", "so", "instead"}:
+            tokens.pop(0)
+        if not tokens or tokens[0] in SUBORDINATORS | PREPOSITIONS or _is_verb(tokens[0]):
+            continue
+        main = itertools.takewhile(lambda word: word not in SUBORDINATORS, tokens[1:])
+        if any(map(_is_verb, main)):
+            return True
+    return False
+
+
+def _is_whole_part(text: str, start: int, end: int) -> bool:
+    """True if text[start:end] is a whole parenthesis, list item or clause.
+
+    It runs from the end of the last word before the cut to the start of the next word after it, so
+    it also has the punctuation on both sides.
+    """
+    cut = text[start:end]
+    if PARENTHESIS.fullmatch(cut):
+        return True
+    cut = re.sub(r"[(（][^()（）]*[)）]", "", cut)  # "and Wikipedia (2,500M words)"
+    left, core, right = re.fullmatch(r"(\W*)(.*?)(\W*)", cut, re.DOTALL).groups()
+    if re.search(r"[()（）]", core) or re.search(r"[(（]", right):
+        return False  # it cuts through a parenthesis
+
+    before = [t[0] for t in _tokens(text[:start])]
+    after = [t[0] for t in _tokens(text[end:])]
+    removed = [t[0] for t in _tokens(core)]
+    separator = r"[,;，、；]|\s[-–]\s|—"
+    # Not the dot of an initial: "John M. Martinis".
+    left_open = not before or bool(re.search(rf"{separator}|[(（:：]", left)) or (
+        len(before[-1]) > 2 and bool(re.match(r"[.!?。！？]", left)))
+    right_open = not after or bool(re.search(rf"{separator}|[)）]", right)) or (
+        # "It has 9 authors, and it was published in 2017."
+        not before and bool(re.search(r"[,;]\s(?:and|but)$", core))) or (
+        len(removed) > 0 and len(removed[-1]) > 2 and bool(re.match(r"[.!?。！？]", right)))
+
+    if right_open and (removed[:1] and removed[0] in CONJUNCTIONS or "&" in left):
+        return not {"between", "both", "either", "neither"} & set(before)  # "both A and B"
+    if right_open and removed[:1] and removed[0] in REASONS:
+        return True
+    if left_open and right_open:
+        return bool(after) or not re.search(r"[:：]", left)  # "The score was: 5"
+
+    # A name before "and": "BERT, GPT-2 and T5". Only names, because "trained on B and C" is one part.
+    names = [w for w in re.findall(r"[^\W_]+", core) if w not in CONJUNCTIONS]
+    if left_open and names and not any(w[0].islower() for w in names):
+        return removed[-1] in CONJUNCTIONS or (
+            bool(before) and bool(after) and after[0] in CONJUNCTIONS)
+    return False
+
+
+def _keeps_a_sentence(quote: str, fix: str, kept: list[bool]) -> bool:
+    """True if every cut is a whole part, and the rest is not a fragment.
+
+    kept says for every word of the quote if it is also in the fix.
+    """
+    text = re.sub(r"[*_\"“”]", "", _mask_citations(quote))
+    tokens = _tokens(text)
+    if len(tokens) != len(kept):
+        return False
+    cut_words = []
+    for stays, run in itertools.groupby(range(len(tokens)), key=lambda i: kept[i]):
+        run = list(run)
+        if stays:
+            continue
+        start = tokens[run[0] - 1][2] if run[0] > 0 else 0
+        end = tokens[run[-1] + 1][1] if run[-1] + 1 < len(tokens) else len(text)
+        if not _is_whole_part(text, start, end):
+            return False
+        if not PARENTHESIS.fullmatch(text[start:end]):
+            cut_words.append([tokens[i][0] for i in run])
+    if _has_main_clause(text):
+        return _has_main_clause(fix)
+    # A list item without a verb, or a sentence that we can't read: keep its start and its verbs.
+    return kept[0] and not any(
+        run[0] not in SUBORDINATORS and any(map(_is_verb, run)) for run in cut_words)
+
+
+def _kept_words(old: list[str], new: list[str]) -> list[bool] | None:
+    """Which words of the old text are in the new one, in the same order. None if it adds a word."""
+    kept, i = [], 0
+    for word in old:
+        kept.append(i < len(new) and word == new[i])
+        i += kept[-1]
+    return kept if i == len(new) else None
+
+
 def safe_fix(quote: str, fix: str) -> str:
-    """The fix if it only removes words from the quote, otherwise "".
+    """The fix if it only removes whole parts from the quote, otherwise "" (delete the sentence).
 
     The fix isn't verified, so it must not add anything. It must also keep every
-    negation: "is not faster" -> "is faster" only removes a word too.
+    negation: "is not faster" -> "is faster" only removes a word too. And it must not leave a gap
+    ("a beam size of for the experiments") or a fragment without its subject or verb.
     """
     fix = CITATION.sub("", fix).strip()
     fix = re.sub(r"^(?:[-*+•]\s+)+", "", fix)  # the draft already has the bullet
+    fix = re.sub(r"\s*[(（]\s*[)）]", "", fix)  # an empty parenthesis
     fix = re.sub(r"\s+(?=[.,;:!?。，；：！？](?:\s|$))", "", fix)  # a space left by a citation
     old = [t[0] for t in _tokens(quote)]
     new = [t[0] for t in _tokens(fix)]
-    remaining = iter(old)
-    only_removes = all(word in remaining for word in new)  # same words, in the same order
-    same_negations = all(old.count(word) == new.count(word) for word in NEGATIONS)
-    return fix if new and only_removes and same_negations else ""
+    if not new or any(old.count(word) != new.count(word) for word in NEGATIONS):
+        return ""
+    kept = _kept_words(old, new)
+    if kept is None:
+        return ""
+    # If a word occurs twice, there are several ways to see what was removed: match from both ends.
+    from_the_end = _kept_words(old[::-1], new[::-1])[::-1]
+    if all(kept) or _keeps_a_sentence(quote, fix, kept) or _keeps_a_sentence(
+            quote, fix, from_the_end):
+        return fix
+    return ""
 
 
 def find_unchecked(draft: str, spans: list[tuple[int, int] | None]) -> list[str]:
@@ -181,11 +312,6 @@ def find_unchecked(draft: str, spans: list[tuple[int, int] | None]) -> list[str]
         if not covered and not is_heading and len(_tokens(m[0])) >= 5:
             unchecked.append(m[0].strip())
     return unchecked
-
-
-def _mask_citations(text: str) -> str:
-    """Blank out citations, to keep the positions but not the parentheses around urls."""
-    return CITATION.sub(lambda m: m[0] if m["code"] else " " * len(m[0]), text)
 
 
 def _close_parenthesis(draft: str, start: int, end: int) -> int:

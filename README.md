@@ -98,6 +98,8 @@ it is needed, and stops it when the backend shuts down.
 2. **Claim check** (one LLM call): splits the draft into claims and labels each one
    `supported`, `partially_supported` or `not_supported`, with evidence ids.
 3. **Policy** (code): return the answer, remove what isn't supported, or abstain.
+   Only whole parentheses, list items and clauses are cut out of a sentence. If that would leave a
+   broken sentence, the whole sentence is removed.
 
 The draft never reaches the browser: the chat shows a status until the final answer is ready.
 Each result is one JSON line in `backend/logs/verification.jsonl`. Set `VERIFY_ANSWERS=false` in
