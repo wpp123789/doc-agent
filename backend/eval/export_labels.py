@@ -4,7 +4,7 @@ Run from backend/ with:  python eval/export_labels.py
 Writes results/to_label.csv, and results/label_key.json with the judge's labels. Don't open the
 key before you finish labeling.
 
-The rows are shuffled, and nothing in the sheet shows what the judge or the guard decided. That is
+The rows are shuffled, and nothing in the sheet shows what the judge decided. That is
 also why every row has all the evidence of its turn, not just what the judge picked: an empty cell
 would show that the judge found no support. Sources that the sentence cites come first.
 """
@@ -82,8 +82,7 @@ def collect() -> tuple[list[dict], dict]:
             skipped["errors"] += 1
             continue
         evidence, checked = get_evidence(record), record["verification"]
-        after = checked.get("claims_after_guard", [])
-        downgraded = {d["claim"] for d in checked.get("guard_downgrades", [])}
+        after = checked.get("claims_after_policy", [])
 
         def add(claim: str, quote: str, key: dict) -> None:
             sentence = draft_sentence(quote, record["draft"])
@@ -100,7 +99,7 @@ def collect() -> tuple[list[dict], dict]:
             add(claim["claim"], claim["quote"], {
                 "origin": "judge", "judge_label": claim["label"], "judge_evidence": claim["evidence_ids"],
                 "final_label": after[i]["label"] if i < len(after) else None,
-                "guard_downgraded": claim["claim"] in downgraded, "is_main": claim["is_main"],
+                "is_main": claim["is_main"],
             })
         for text in checked.get("unchecked_sentences", []):
             add(re.sub(r"\s{2,}", " ", text), text, {

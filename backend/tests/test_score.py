@@ -180,7 +180,7 @@ class ExportTest(unittest.TestCase):
         claim = {"claim": "It is 64.", "kind": "fact", "is_main": True, "label": label,
                  "evidence_ids": evidence_ids, "quote": "It is 64", "fix": ""}
         r["judge_claims"] = [claim, claim | {"kind": "not_found"}]
-        r["verification"] = {"claims_after_guard": [claim], "guard_downgrades": [],
+        r["verification"] = {"claims_after_policy": [claim],
                              "unchecked_sentences": ["Nobody checked this one here."]}
         with patch.object(export_labels, "load", lambda: ([question()], {"x": r})):
             return export_labels.collect()

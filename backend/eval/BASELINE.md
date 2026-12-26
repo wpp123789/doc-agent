@@ -3,6 +3,10 @@
 The first full run of the evaluation. This file is a fixed record: don't overwrite it. Put later
 results in a new file.
 
+> **Later:** the guard was removed in the commit "Remove guard: no added detection in stress test",
+> right after `8f9acd3`. See [STRESS.md](STRESS.md) for the reason. The results below
+> are unchanged; check out `8f9acd3` to reproduce them.
+
 **Claim labels: AI-labeled; author review pending.**
 
 - 24 questions, one run, no errors and no reruns. Rules: [SCORING.md](SCORING.md).

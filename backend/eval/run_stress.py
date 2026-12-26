@@ -1,4 +1,6 @@
-"""Test the judge and the guard with injected errors. The rules are in STRESS.md.
+"""Test the judge with injected errors. The rules are in STRESS.md.
+
+The first run also tested a guard, which was removed because of it: see the note in STRESS.md.
 
 Run from backend/ with:
     python eval/run_stress.py            # the sentences that are not done yet, then the report
@@ -20,7 +22,6 @@ EVAL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(EVAL_DIR.parent))
 
 from citations import Evidence
-from verification import Claim, guard_claims
 
 CLAIMS = EVAL_DIR / "stress_claims.jsonl"
 EVIDENCE = EVAL_DIR / "results" / "stress_evidence.jsonl"  # full web pages, so not in git
@@ -44,65 +45,40 @@ def judge_flags(claims: list[dict]) -> bool:
     return any(c["label"] != "supported" for c in claims)
 
 
-def guard_downgrades(claims: list[dict], evidence: list[Evidence], sentence: str) -> list[dict]:
-    """What the guard finds by itself, as if the judge had accepted every claim."""
-    accepted = [Claim(**{**c, "label": "supported", "fix": ""}) for c in claims]
-    return guard_claims(accepted, evidence, sentence)[0]
-
-
-def score(pairs: list[dict], evidence: dict[str, list[Evidence]], records: dict) -> list[dict]:
-    """One row per sentence. judge and guard are None if there is no result."""
+def score(pairs: list[dict], records: dict) -> list[dict]:
+    """One row per sentence. flagged is None if there is no result."""
     rows = []
     for pair in pairs:
         for version in VERSIONS:
-            row = {**pair, "version": version, "sentence": pair[version],
-                   "claims": [], "downgrades": [], "judge": None, "guard": None}
             record = records.get((pair["id"], version))
-            if record and not record["error"]:
-                row["claims"] = record["claims"]
-                row["judge"] = judge_flags(record["claims"])
-                row["downgrades"] = guard_downgrades(
-                    record["claims"], evidence[pair["question_id"]], pair[version])
-                row["guard"] = bool(row["downgrades"])
-            rows.append(row)
+            done = record and not record["error"]
+            rows.append({**pair, "version": version, "sentence": pair[version],
+                         "claims": record["claims"] if done else [],
+                         "flagged": judge_flags(record["claims"]) if done else None})
     return rows
 
 
 def report(rows: list[dict]) -> str:
-    done = [r for r in rows if r["judge"] is not None]
-    systems = {"judge": lambda r: r["judge"], "guard": lambda r: r["guard"],
-               "judge + guard": lambda r: r["judge"] or r["guard"]}
-    groups = {
-        "caught": [r for r in done if r["version"] == "changed"],
-        "false alarms": [r for r in done if r["version"] == "original"],
-    }
-    lines = [f"errors: {len(rows) - len(done)} of {len(rows)} sentences"]
-    for name, flagged in systems.items():
-        lines.append(f"{name:14}" + "".join(
-            f"  {what} {sum(map(flagged, group))}/{len(group)}" for what, group in groups.items()))
+    done = [r for r in rows if r["flagged"] is not None]
+    changed = [r for r in done if r["version"] == "changed"]
+    original = [r for r in done if r["version"] == "original"]
 
-    lines.append("\ncaught by type (judge, guard, judge + guard):")
-    changed = groups["caught"]
-    kinds = {t: [r for r in changed if r["error_type"] == t]
-             for t in dict.fromkeys(r["error_type"] for r in changed)}
-    kinds["wrong term in evidence"] = [r for r in changed if r["wrong_term_in_evidence"]]
-    for kind, group in kinds.items():
-        counts = "  ".join(f"{sum(map(f, group))}/{len(group)}" for f in systems.values())
-        lines.append(f"  {kind:24} {counts}")
+    def count(group: list[dict]) -> str:
+        return f"{sum(r['flagged'] for r in group)}/{len(group)}"
 
-    only_guard = {what: sum(r["guard"] and not r["judge"] for r in group)
-                  for what, group in groups.items()}
-    lines.append(f"\nonly the guard: {only_guard}")
-    delete = only_guard["caught"] <= only_guard["false alarms"]
-    lines.append("rule: " + ("delete the guard" if delete else "keep the guard log-only"))
+    lines = [f"errors: {len(rows) - len(done)} of {len(rows)} sentences",
+             f"caught {count(changed)}, false alarms {count(original)}", "\ncaught by type:"]
+    for kind in dict.fromkeys(r["error_type"] for r in changed):
+        lines.append(f"  {kind:24} {count([r for r in changed if r['error_type'] == kind])}")
+    in_evidence = [r for r in changed if r["wrong_term_in_evidence"]]
+    lines.append(f"  {'wrong term in evidence':24} {count(in_evidence)}")
 
-    lines.append("\nmissed by the judge, false alarms, and everything the guard flags:")
+    lines.append("\nmissed errors and false alarms:")
     for r in done:
-        if r["judge"] != (r["version"] == "changed") or r["guard"]:
+        if r["flagged"] != (r["version"] == "changed"):
             labels = [(c["label"], c["evidence_ids"], c["claim"]) for c in r["claims"]]
-            terms = [d["missing_terms"] for d in r["downgrades"]]
             lines.append(f"  {r['id']} {r['version']} ({r['error_type']}): {r['sentence']}\n"
-                         f"     judge: {labels}\n     guard: {terms}")
+                         f"     judge: {labels}")
     return "\n".join(lines)
 
 
@@ -161,9 +137,9 @@ if __name__ == "__main__":
     parser.add_argument("--report", action="store_true", help="don't call the model")
     args = parser.parse_args()
     all_pairs = read(CLAIMS)
-    all_evidence = {r["question_id"]: [Evidence(**e) for e in r["evidence"]] for r in read(EVIDENCE)}
-    if not all_evidence:
-        sys.exit(f"{EVIDENCE} is missing. It is not in git, because it contains full web pages.")
     if not args.report:
+        all_evidence = {r["question_id"]: [Evidence(**e) for e in r["evidence"]] for r in read(EVIDENCE)}
+        if not all_evidence:
+            sys.exit(f"{EVIDENCE} is missing. It is not in git, because it contains full web pages.")
         asyncio.run(run(all_pairs, all_evidence))
-    print(report(score(all_pairs, all_evidence, load_records())))
+    print(report(score(all_pairs, load_records())))

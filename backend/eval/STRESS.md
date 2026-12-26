@@ -3,6 +3,10 @@
 The [baseline](BASELINE.md) had only 2 claims without sufficient evidence, too few to tell whether
 the judge or the guard catches errors. This test injects known errors.
 
+> **Later:** the guard was removed in the commit "Remove guard: no added detection in stress test",
+> right after `8f9acd3`. `run_stress.py` now only scores the judge. The rules and results
+> below are unchanged; check out `8f9acd3` to reproduce them.
+
 - `stress_claims.jsonl` has 30 pairs: a correct sentence, and the same sentence with one error.
 - Errors: 8 numbers, 4 dates, 8 names, 5 opposite meanings, 5 added details that are not in the
   evidence. In 13 pairs (`wrong_term_in_evidence`), the wrong term does appear in the evidence, but

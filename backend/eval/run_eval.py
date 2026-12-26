@@ -57,7 +57,7 @@ class Recorder:
 
     def reset(self) -> None:
         self.gemini_calls: list[dict] = []  # one per HTTP request, so retries count too
-        self.judge_claims: list[dict] = []  # before the guard changes the labels
+        self.judge_claims: list[dict] = []  # before the policy changes the labels
         self.verification: dict = {}
 
     def install(self) -> None:
@@ -87,9 +87,7 @@ class Recorder:
                 self.verification |= {
                     "action": result.action,
                     "reason": result.reason,
-                    "claims_after_guard": [c.model_dump() for c in result.claims],
-                    "guard_downgrades": result.guard_downgrades,
-                    "guard_number_words": result.guard_number_words,
+                    "claims_after_policy": [c.model_dump() for c in result.claims],
                     "unchecked_sentences": result.unchecked,
                     "quotes_not_found": result.quotes_not_found,
                 }
@@ -238,7 +236,6 @@ async def main() -> None:
                     "attempt": attempt,
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "commit": commit,
-                    "guard_mode": verification.guard_mode(),
                     "question_hash": hashlib.sha256(json.dumps(question).encode()).hexdigest()[:12],
                 }
                 with RAW.open("a", encoding="utf-8") as f:

@@ -5,7 +5,6 @@ Run from backend/ with:  python -m unittest discover tests
 
 import asyncio
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -21,9 +20,9 @@ from google.genai.errors import ClientError, ServerError
 
 import verification
 import verified_agent
-from citations import Evidence, build_evidence, check_citations, clean_url
+from citations import build_evidence, check_citations, clean_url
 from verification import (
-    ABSTAIN_MESSAGE, Claim, VerifierError, apply_policy, find_quote, guard_claims, key_terms, safe_fix
+    ABSTAIN_MESSAGE, Claim, VerifierError, apply_policy, find_quote, safe_fix
 )
 
 DOCS = {
@@ -141,126 +140,6 @@ class QuoteTest(unittest.TestCase):
         self.assertEqual(safe_fix(quote, "Google released BERT."), "")  # changed order
         self.assertEqual(safe_fix("It is not faster.", "It is faster."), "")  # lost negation
         self.assertEqual(safe_fix("It isn't faster.", "It is faster."), "")
-
-
-class GuardTest(unittest.TestCase):
-    """Numbers and names in a claim must be in the evidence that the claim cites."""
-
-    def guard(self, text, evidence_text, **options):
-        """Returns (label after the guard, missing terms, "eight" / "8" differences)."""
-        checked = claim(text, **options)
-        evidence = [Evidence("D1", evidence_text), Evidence("D2", "GPT-3 has 96 heads.")]
-        downgrades, number_words = guard_claims([checked], evidence)
-        missing = downgrades[0]["missing_terms"] if downgrades else []
-        return checked.label, missing, number_words[0]["terms"] if number_words else []
-
-    def test_missing_version_is_downgraded(self):
-        # D2 does mention GPT-3, but the claim only cites D1.
-        for label in ("supported", "partially_supported"):
-            self.assertEqual(self.guard("GPT-3 is a decoder", "GPT is a decoder", label=label),
-                             ("not_supported", ["GPT-3"], []))
-        self.assertEqual(self.guard("It beats Llama 3", "Llama and 3 others")[1], ["Llama 3"])
-        self.assertEqual(self.guard("It beats GPT-3", "It beats GPT-3.5")[1], ["GPT-3"])
-
-    def test_number_in_another_notation_is_kept(self):
-        for text, evidence in [
-            ("The model has 8 heads", "We employ h = 8 parallel layers"),
-            ("It scored 28.4% with 1,000 steps", "28.4 BLEU after 1000 steps"),
-            ("It uses GPT-3 and BERT-base", "**GPT 3** and BERTBASE"),
-            ("These are LLMs for EN-DE", "an LLM for en\u2013de"),
-        ]:
-            self.assertEqual(self.guard(text, evidence), ("supported", [], []))
-
-    def test_part_of_a_number_is_not_enough(self):
-        self.assertEqual(self.guard("It has 8 heads", "It scored 28.8 with 80 heads")[1], ["8"])
-
-    def test_claim_without_terms_is_not_affected(self):
-        self.assertEqual(self.guard("Popular models use attention", "Something else"),
-                         ("supported", [], []))
-
-    def test_number_words_are_only_logged(self):
-        self.assertEqual(self.guard("It has eight heads", "h = 8"), ("supported", [], ["eight"]))
-        self.assertEqual(self.guard("It has 8 heads", "eight heads"), ("supported", [], ["8"]))
-
-    def test_not_found_claims_are_not_affected(self):
-        self.assertEqual(self.guard("The paper has no GPT-5 score", "x", kind="not_found")[0],
-                         "supported")
-
-    def test_key_terms(self):
-        self.assertEqual(
-            key_terms("In 2017, GPT-3-based Llama 3 beat T5 on English-to-German by 28.4%."),
-            ["2017", "GPT-3", "Llama 3", "T5", "28.4"],
-        )
-        self.assertEqual(key_terms("Google's BERT, a Transformer, and BERT-base got BLEU on EN-DE"),
-                         ["BERT", "BERT-base", "BLEU", "EN-DE"])
-        self.assertEqual(key_terms("Uses 8 heads. The 12 layers. Top 5 RoBERTa"), ["8", "12", "5"])
-
-    def test_a_fix_that_keeps_the_missing_term_is_not_used(self):
-        bad = claim("GPT-3 is a fast decoder", "partially_supported", fix="GPT-3 is a decoder")
-        guard_claims([bad], [Evidence("D1", "GPT is a decoder")])
-        self.assertEqual(bad.fix, "")
-
-
-class GuardQuoteTest(unittest.TestCase):
-    """Names with a number are also checked in the draft sentence, which the claim may shorten."""
-
-    LLAMA = [Evidence("D1", "Llama 2 and Llama 4 are open models.")]
-
-    def run_guard(self, draft, *claims, evidence=None):
-        evidence = evidence or self.LLAMA
-        downgrades, _ = guard_claims(list(claims), evidence, draft)
-        self.fixes = [d["guard_fix"] for d in downgrades]
-        result = apply_policy(draft, list(claims), [], evidence)
-        return result.answer.removesuffix(f"\n\n{verification.REMOVED_NOTE}")
-
-    def short(self, quote, text="Meta has a model family", **options):
-        """A claim that leaves out the names in its quote."""
-        return claim(quote, **options).model_copy(update={"claim": text})
-
-    def test_parenthetical_is_removed(self):
-        for draft, expected in [
-            ("Llama family (such as Llama 3 and newer iterations)", "Llama family"),
-            ("* **Open:** The **Llama** family (such as **Llama 3**), and others.",
-             "* **Open:** The **Llama** family, and others."),
-            ("The family (Llama 2) and (Llama 3) is open.", "The family (Llama 2) and is open."),
-            ("The family is open (see **Llama 3**).", "The family is open."),
-        ]:
-            self.assertEqual(self.run_guard(draft, self.short(draft)), expected)
-            self.assertEqual(self.fixes, ["removed_parenthetical"])
-
-    def test_also_when_the_claim_has_the_name(self):
-        draft = "Llama family (such as Llama 3)"
-        self.assertEqual(self.run_guard(draft, claim(draft)), "Llama family")
-
-    def test_sentence_is_removed_when_the_name_is_not_in_parentheses(self):
-        draft = "Llama 2 is open. GPT-4 uses a decoder."
-        answer = self.run_guard(draft, claim("Llama 2 is open"),
-                                self.short("GPT-4 uses a decoder", "It uses a decoder"))
-        self.assertEqual((answer, self.fixes), ("Llama 2 is open.", ["removed_sentence"]))
-
-    def test_negation_is_never_removed(self):
-        draft = "Llama 2 is open. The family is closed (but not Llama 3)."
-        answer = self.run_guard(draft, claim("Llama 2 is open"),
-                                self.short("The family is closed (but not Llama 3)"))
-        self.assertEqual((answer, self.fixes), ("Llama 2 is open.", ["removed_sentence"]))
-
-    def test_names_in_the_evidence_are_kept(self):
-        draft = "Llama family (such as Llama 4)"
-        self.assertEqual(self.run_guard(draft, self.short(draft)), draft)
-        self.assertEqual(self.fixes, [])
-
-    def test_two_claims_in_one_sentence_with_different_evidence(self):
-        draft = "Llama 2 is open and GPT-4 is closed."
-        evidence = [*self.LLAMA, Evidence("D2", "GPT-4 is closed.")]
-        answer = self.run_guard(draft, self.short(draft, "Llama 2 is open"),
-                                self.short(draft, "GPT-4 is closed", ids=("D2",)), evidence=evidence)
-        self.assertEqual((answer, self.fixes), (draft, []))
-
-    def test_normal_capitalized_words_are_not_checked(self):
-        draft = "The original Transformer model was published in 2017"
-        evidence = [Evidence("D1", "Attention is all you need, 2017.")]
-        self.assertEqual(self.run_guard(draft, claim(draft), evidence=evidence), draft)
-        self.assertEqual(self.fixes, [])
 
 
 class PolicyTest(unittest.TestCase):
@@ -413,40 +292,6 @@ class ClaimCheckTest(OfflineCase):
         entry = self.log()[0]
         self.assertEqual(entry["claims"][0]["evidence_ids"], ["D1"])
         self.assertEqual((entry["action"], entry["question"]), ("verified", "How many?"))
-
-    async def verify_with_guard(self, mode):
-        """The judge accepts "900 GPUs", which is not in the evidence. mode None: not set."""
-        text = "It was trained on 900 GPUs"
-        self.mock_judge(judgement(claim("The base model uses 8 heads"),
-                                  claim(text, ids=("D2",), main=False)))
-        with patch.dict(os.environ, {"GUARD_MODE": mode} if mode else {}):
-            if not mode:
-                os.environ.pop("GUARD_MODE", None)
-            result = await verification.verify("q", f"{HEADS} {GPUS}", EVIDENCE, ["search_documents"])
-        entry = self.log()[-1]
-        self.assertEqual(entry["guard_downgrades"],  # logged in both modes
-                         [{"claim": text, "missing_terms": ["900", "GPUs"],
-                           "guard_fix": "removed_sentence"}])
-        return result, entry
-
-    async def test_guard_only_logs_by_default(self):
-        for mode in (None, "log", " LOG "):
-            result, entry = await self.verify_with_guard(mode)
-            self.assertEqual((result.action, result.answer), ("verified", f"{HEADS} {GPUS}"))
-            self.assertEqual([c["label"] for c in entry["claims"]], ["supported", "supported"])
-            self.assertEqual(result.summary()["supported"], 2)
-            self.assertEqual(entry["guard_mode"], "log")
-
-    async def test_unknown_guard_mode_only_logs(self):
-        with self.assertLogs(verification.logger, "WARNING"):
-            result, _ = await self.verify_with_guard("enforced")
-        self.assertEqual(result.action, "verified")
-
-    async def test_enforced_guard_overrules_the_judge(self):
-        result, entry = await self.verify_with_guard("enforce")
-        self.assertEqual(result.answer, f"{HEADS}\n\n{verification.REMOVED_NOTE}")
-        self.assertEqual(entry["claims"][1]["label"], "not_supported")
-        self.assertEqual(entry["guard_mode"], "enforce")
 
     async def test_invalid_json_is_asked_once_more(self):
         judge = self.mock_judge('{"claims": [{"claim": 1}]}', judgement())
