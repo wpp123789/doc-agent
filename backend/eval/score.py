@@ -1,9 +1,12 @@
-"""Score results/raw.jsonl with the rules in SCORING.md. Offline: no model or search calls.
+"""Score the recorded answers with the rules in SCORING.md. Offline: no model or search calls.
 
-Run from backend/ with:  python eval/score.py
-Writes results/scores.json, and prints a summary.
+Run from backend/ with:
+    python eval/score.py                                      # results/raw.jsonl
+    python eval/score.py --questions holdout_questions.jsonl  # results/holdout_questions/raw.jsonl
+Writes scores.json next to raw.jsonl, and prints a summary.
 """
 
+import argparse
 import json
 import re
 import statistics
@@ -19,6 +22,7 @@ from citations import CITATION, Citation, Evidence, _url_key, check_citations
 from verification import ABSTAIN_MESSAGE, CITATION_NOTE, REMOVED_NOTE
 from verified_agent import BUSY_MESSAGE, ERROR_MESSAGE
 
+QUESTIONS = "questions.jsonl"
 TOP_K = 4
 
 # _normalize() has already turned "didn't" and "cannot" into "did not" and "can not".
@@ -241,18 +245,32 @@ def report(scores: list[dict], records: dict[str, dict]) -> str:
     return "\n".join(lines)
 
 
-def load() -> tuple[list[dict], dict[str, dict]]:
+def results_dir(questions_file: str) -> Path:
+    """Every other question file gets its own folder, so its records never mix with the baseline."""
+    results = EVAL_DIR / "results"
+    return results if questions_file == QUESTIONS else results / Path(questions_file).stem
+
+
+def add_questions_option(parser: argparse.ArgumentParser) -> None:
+    files = sorted(p.name for p in EVAL_DIR.glob("*questions.jsonl"))
+    parser.add_argument("--questions", default=QUESTIONS, choices=files, help="question file in eval/")
+
+
+def load(questions_file: str = QUESTIONS) -> tuple[list[dict], dict[str, dict]]:
     """The questions that have a record, and the last attempt of each."""
     def read(path):
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
-    records = {r["id"]: r for r in read(EVAL_DIR / "results" / "raw.jsonl")}
-    return [q for q in read(EVAL_DIR / "questions.jsonl") if q["id"] in records], records
+    records = {r["id"]: r for r in read(results_dir(questions_file) / "raw.jsonl")}
+    return [q for q in read(EVAL_DIR / questions_file) if q["id"] in records], records
 
 
 if __name__ == "__main__":
-    questions, records = load()
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    add_questions_option(parser)
+    questions_file = parser.parse_args().questions
+    questions, records = load(questions_file)
     scores = [score(q, records[q["id"]]) for q in questions]
-    path = EVAL_DIR / "results" / "scores.json"
+    path = results_dir(questions_file) / "scores.json"
     path.write_text(json.dumps(scores, ensure_ascii=False, indent=1), encoding="utf-8")
     print(report(scores, records))

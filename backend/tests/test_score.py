@@ -13,7 +13,9 @@ sys.path[:0] = [str(BACKEND), str(BACKEND / "eval")]
 
 import export_labels
 from citations import build_evidence
-from score import clean_answer, contains, grade, is_error, missing_terms, retrieval_hits, score
+from score import (
+    clean_answer, contains, grade, is_error, missing_terms, results_dir, retrieval_hits, score
+)
 from verification import ABSTAIN_MESSAGE, REMOVED_NOTE
 from verified_agent import BUSY_MESSAGE
 
@@ -171,6 +173,14 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual((result["draft"]["verdict"], result["final"]["verdict"]), ("correct", "wrong"))
         self.assertEqual((result["draft"]["valid_citations"], result["draft"]["citations"]), (1, 2))
         self.assertEqual(result["final"]["citations"], 0)
+
+
+class ResultsDirTest(unittest.TestCase):
+    def test_other_questions_never_write_to_the_baseline(self):
+        baseline = results_dir("questions.jsonl")
+        holdout = results_dir("holdout_questions.jsonl")
+        self.assertEqual(baseline, BACKEND / "eval" / "results")
+        self.assertEqual(holdout, baseline / "holdout_questions")
 
 
 class ExportTest(unittest.TestCase):

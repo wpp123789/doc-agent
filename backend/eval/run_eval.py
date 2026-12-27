@@ -1,11 +1,13 @@
-"""Ask the agent every question in questions.jsonl and record everything that happens.
+"""Ask the agent every question in a question file and record everything that happens.
 
 Run from backend/ with:
     python eval/run_eval.py --only doc_01 none_01 web_02
     python eval/run_eval.py              # the questions that are not done yet
+    python eval/run_eval.py --questions holdout_questions.jsonl
 
 It uses the same app as the server (agent.py), with a new session for every question. Each attempt
-is one line in results/raw.jsonl. Stop it at any time: the next run continues where it stopped.
+is one line in raw.jsonl, in results/ or, for another question file, in results/<its name>/.
+Stop it at any time: the next run continues where it stopped.
 """
 
 import argparse
@@ -32,11 +34,7 @@ import agent
 import verification
 import verified_agent
 from citations import _tool_result, build_evidence
-from score import is_error
-
-QUESTIONS = EVAL_DIR / "questions.jsonl"
-RESULTS = EVAL_DIR / "results"
-RAW = RESULTS / "raw.jsonl"
+from score import add_questions_option, is_error, results_dir
 
 MAX_ATTEMPTS = 3  # per question and run of this script, only used after an error
 RATE_LIMIT_WAIT_SECONDS = 65  # Gemini's per-minute limits are free again after a minute
@@ -60,7 +58,7 @@ class Recorder:
         self.judge_claims: list[dict] = []  # before the policy changes the labels
         self.verification: dict = {}
 
-    def install(self) -> None:
+    def install(self, log_file: Path) -> None:
         original_async = BaseApiClient._async_request_once
         original_sync = BaseApiClient._request_once
         original_judge = verification.judge_claims
@@ -100,7 +98,7 @@ class Recorder:
         verification.judge_claims = judge
         verified_agent.verify = verify
         # Keep the evaluation out of the log of the real app.
-        verification.LOG_FILE = RESULTS / "verification.jsonl"
+        verification.LOG_FILE = log_file
 
     @contextlib.contextmanager
     def _gemini_call(self, http_request):
@@ -182,11 +180,11 @@ def daily_limit(record: dict) -> bool:
 # --- The whole run ------------------------------------------------------------------
 
 
-def load_records() -> dict[str, dict]:
+def load_records(raw: Path) -> dict[str, dict]:
     """The last attempt of every question."""
-    if not RAW.exists():
+    if not raw.exists():
         return {}
-    lines = RAW.read_text(encoding="utf-8").splitlines()
+    lines = raw.read_text(encoding="utf-8").splitlines()
     return {r["id"]: r for r in map(json.loads, lines)}
 
 
@@ -203,20 +201,24 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--only", nargs="+", metavar="ID", help="run only these questions")
     parser.add_argument("--pause", type=float, default=15, help="seconds between questions")
+    add_questions_option(parser)
     args = parser.parse_args()
     if not agent.VERIFY_ANSWERS:
         sys.exit("Set VERIFY_ANSWERS=true: the evaluation compares drafts with final answers.")
 
-    questions = [json.loads(line) for line in QUESTIONS.read_text(encoding="utf-8").splitlines()]
+    lines = (EVAL_DIR / args.questions).read_text(encoding="utf-8").splitlines()
+    questions = [json.loads(line) for line in lines]
     if args.only:
         if unknown := set(args.only) - {q["id"] for q in questions}:
             sys.exit(f"Unknown ids: {', '.join(sorted(unknown))}")
         questions = [q for q in questions if q["id"] in args.only]
 
-    RESULTS.mkdir(exist_ok=True)
-    records = load_records()
+    results = results_dir(args.questions)
+    results.mkdir(parents=True, exist_ok=True)
+    raw = results / "raw.jsonl"
+    records = load_records(raw)
     recorder = Recorder()
-    recorder.install()
+    recorder.install(results / "verification.jsonl")
     runner = InMemoryRunner(app=agent.adk_app)
     commit = git_commit()
     first = True
@@ -238,7 +240,7 @@ async def main() -> None:
                     "commit": commit,
                     "question_hash": hashlib.sha256(json.dumps(question).encode()).hexdigest()[:12],
                 }
-                with RAW.open("a", encoding="utf-8") as f:
+                with raw.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 failed = is_error(record)
                 print(f"{question['id']}: {'ERROR' if failed else record['verification'].get('action')}"
