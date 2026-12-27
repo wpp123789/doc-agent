@@ -95,3 +95,13 @@ without it was not run on these questions.
   ones.
 
 The raw records are in `eval/results/holdout_questions/`, which is not in git.
+
+## Changes after this evaluation
+
+Two stability fixes were made after the run. **All results above come from the version before them
+(`40c7d94`), and the evaluation was not repeated.** So the score of the current version is unknown.
+
+- `0df79ba` "Cap searches per turn": at most 4 `search_documents` and 3 `web_search` calls per question,
+  enforced in code. The same search is not run twice. Reason: the 17 searches of hold_doc_04.
+- `fe9b123` "Repair malformed web links": a link inside the parentheses of another link becomes two
+  normal links. Reason: the garbled citation of hold_web_04.
