@@ -1,183 +1,200 @@
-# Doc Agent
+# DocAgent
 
-A document Q&A agent, built as a portfolio project.
+A question-answering agent for your PDFs and the web. It cites its sources, and **checks every
+answer against the evidence it retrieved before showing it**.
 
-- **Backend:** a [Google ADK](https://adk.dev) agent (Python 3.12), served over the
-  [AG-UI](https://docs.ag-ui.com) protocol with FastAPI.
-- **Frontend:** a Next.js (App Router, TypeScript, Tailwind) chat UI built with
-  [CopilotKit](https://docs.copilotkit.ai).
+Built with Google ADK, MCP, Supabase pgvector, CopilotKit and Next.js.
 
-- **RAG:** PDFs are split with LangChain, embedded with `gemini-embedding-001` (768
-  dimensions) and stored in Supabase Postgres with pgvector.
+## Highlights
 
-- **Web search:** our own [MCP](https://modelcontextprotocol.io) server, which calls the
-  [Tavily](https://tavily.com) Search API.
+- **Agentic RAG.** The agent decides whether to search the documents, the web, or both, and can
+  search again with a different query.
+- **Its own MCP server** for web search, connected over stdio.
+- **Two-step verification.** Code checks that every citation exists; an LLM judge checks that the
+  evidence supports every claim. Unsupported parts are removed, or the agent abstains.
+- **Measured, including what didn't work.** An evaluation showed that one of my own checks made
+  answers worse, so I removed it. See [Evaluation](#evaluation).
+- **Built for failures.** Retries, a fallback model, search limits and a time limit per question.
 
-- **Verification:** every answer is checked against its sources before it is shown. See
-  [Answer verification](#answer-verification).
+## Architecture
 
-The agent has three tools:
+```mermaid
+flowchart LR
+    U["Browser<br/>Next.js + CopilotKit"] -->|AG-UI| A["FastAPI<br/>Google ADK agent"]
+    A -->|function tool| S["search_documents"]
+    S --> DB[("Supabase<br/>pgvector")]
+    A -->|MCP over stdio| M["web_search server"]
+    M --> T["Tavily Search API"]
+    A -->|draft + evidence| V["Verifier"]
+    V -->|checked answer| U
+```
 
-| Tool | What it does | How it is connected |
+| Part | Technology |
+| --- | --- |
+| Frontend | Next.js, TypeScript, Tailwind, CopilotKit |
+| Agent | Google ADK (Python 3.12), served over AG-UI with FastAPI |
+| Models | `gemini-3.5-flash-lite` for the agent and the judge, `gemini-3.1-flash-lite` as fallback |
+| Retrieval | LangChain PDF loading and splitting, `gemini-embedding-001`, pgvector with an HNSW index |
+| Web search | MCP server built with the official Python SDK, calling Tavily |
+
+## How it works
+
+**1. Ingestion.** A PDF is split into chunks of 1,000 characters with 150 overlap. Each chunk is
+embedded (768 dimensions) and stored with its file name and page number.
+
+**2. Answering.** The agent picks its tools:
+
+| Tool | Returns | Limit per question |
 | --- | --- | --- |
-| `search_documents(query)` | finds relevant passages in the uploaded PDFs | Python function |
-| `web_search(query, max_results)` | searches the web for recent or missing facts | MCP server, over stdio |
-| `get_current_time(city)` | small demo tool | Python function |
+| `search_documents` | the 4 closest chunks by cosine similarity, with file and page | 4 calls |
+| `web_search` | titles, URLs and page excerpts | 3 calls |
+| `get_current_time` | the local time in a city (small demo tool) | none |
 
-Built by following the official guide: https://adk.dev/integrations/copilotkit/
+**3. Verification.** The draft stays on the server while it goes through three steps:
 
-## Folder structure
+1. **Citation check (code).** Every `[file.pdf, p. 5]` and web link must match a source that was
+   retrieved for this question. Missing URLs are filled in when the title matches a result.
+2. **Claim check (LLM judge).** The answer is split into claims, each labeled `supported`,
+   `partially_supported` or `not_supported`.
+3. **Policy (code).** Keep the answer, remove unsupported parts, or abstain. The judge only labels;
+   code decides. A correction can delete text but never add any.
 
-```
-doc-agent/
-├── backend/
-│   ├── agent.py            # ADK agent + FastAPI app with the /ag-ui and /upload endpoints
-│   ├── models.py           # Gemini with retries and a fallback model
-│   ├── verified_agent.py   # ADK agent that verifies, shows its status, limits the time
-│   ├── search_limit.py     # at most 4 document and 3 web searches per question
-│   ├── verification.py     # claim check (LLM judge), policy and log
-│   ├── citations.py        # evidence and citation check (plain code)
-│   ├── tests/              # offline tests, no API keys needed
-│   ├── rag.py              # PDF ingestion and the search_documents tool
-│   ├── ingest.py           # command line: ingest one PDF
-│   ├── mcp_server/web_search_server.py  # MCP server with the web_search tool
-│   ├── sql/001_documents.sql  # table, HNSW index and search function
-│   ├── requirements.txt    # pinned Python dependencies
-│   └── .env.example        # template for the Gemini, Supabase and Tavily keys
-├── frontend/
-│   ├── app/
-│   │   ├── api/copilotkit/[[...slug]]/route.ts  # CopilotKit runtime → backend
-│   │   ├── providers.tsx   # <CopilotKit> provider
-│   │   ├── layout.tsx      # root layout, wraps the app in Providers
-│   │   ├── page.tsx        # upload bar + full-height CopilotChat
-│   │   ├── agent-status.tsx  # "Searching..." status and "Verified: 4/4 claims" badge
-│   │   ├── upload-button.tsx  # "Upload PDF" button
-│   │   └── globals.css     # Tailwind
-│   ├── package.json
-│   └── .env.example        # template for the backend URLs
-├── docs/                   # put PDFs to ingest here
-└── eval/                   # evaluation (empty for now)
-```
+## Evaluation
 
-## Prerequisites
+The rules were written before the runs, and wrong answers were never run again. Full reports:
+[baseline](backend/eval/BASELINE.md), [stress test](backend/eval/STRESS.md),
+[held-out test](backend/eval/HOLDOUT.md) and [scoring rules](backend/eval/SCORING.md).
 
-- Python 3.12 (with [uv](https://docs.astral.sh/uv/), or plain `python3.12`)
-- Node.js 20 or later
-- A Gemini API key from https://aistudio.google.com/apikey
-- A [Supabase](https://supabase.com) project
-- A Tavily API key from https://app.tavily.com (only needed for web search)
+### Held-out test: 16 new questions
 
-## Set up the database (once)
+| | Draft | After verification |
+| --- | --- | --- |
+| Correct answers | 11/16 | **12/16** |
+| Valid citations | 17/22 | **21/21** |
 
-1. In the Supabase dashboard, open **SQL Editor**, paste `backend/sql/001_documents.sql`
-   and run it.
-2. Copy the project URL and the `service_role` key from the project's API settings. They go
-   in `backend/.env` in the next step. The service role key bypasses all access rules, so
-   never put it in the frontend.
+- Verification fixed 1 answer and broke none.
+- Median time was 7.3 s per question, of which 1.3 s was verification.
+- The right page was in the top 4 results of the first search for 7 of 9 questions.
 
-## Run the backend
+This is one run on a small sample. It measures commit `40c7d94`, before the search limits and a link
+fix were added.
+
+### The check I removed
+
+I had added a string-matching "guard" that rejected claims whose numbers or names weren't literally
+in the evidence. The 24-question baseline showed that it hurt. All three versions use the same drafts:
+
+| Version | Correct answers |
+| --- | --- |
+| Draft, no verification | 20/24 |
+| Citation check + judge | **21/24** |
+| Citation check + judge + guard | 17/24 |
+
+It rejected correct answers over formatting, such as "SQuAD v2.0" against "SQuAD 2.0". Before deciding,
+I set a rule for keeping it and tested both checks on 30 correct sentences and the same 30 with one
+injected error:
+
+| | Errors caught | False alarms |
+| --- | --- | --- |
+| Judge | 30/30 | 1/30 |
+| Guard | 8/30 | 5/30 |
+
+The guard caught nothing that the judge missed, so I deleted it.
+
+### What verification doesn't catch
+
+In the held-out test, the judge accepted all 3 answers that were still wrong. It compares an answer
+with the retrieved evidence, so it can't tell when that evidence is outdated or when the right passage
+was never found. Injected errors are also easier to spot than real ones. **The next gains should come
+from retrieval, not from more verification.**
+
+## Engineering notes
+
+- **Runaway searches.** One question triggered 17 searches and used up the rate limit. A limit in
+  code now caps them, and a repeated query reuses its earlier result.
+- **MCP connection closed too early.** The AG-UI adapter closed the toolset after every message,
+  which could cut off a search in another chat. A small subclass keeps one shared connection open.
+- **Overloaded models.** Some Gemini models hung or returned 503. Each call now has a timeout and
+  retries, then moves to the fallback model. A question ends after 55 seconds at most.
+- **Broken corrections.** Removing one unsupported number could leave half a sentence. Now only whole
+  clauses, list items or parentheses are cut; otherwise the full sentence goes.
+
+## Limitations
+
+- Questions about the "latest" version or event can still get an outdated answer.
+- Retrieval is vector search only. Next steps: hybrid search and a reranker.
+- The same model writes and judges the answers, so both can share a blind spot.
+- Answers appear all at once, because a draft isn't shown before it is checked.
+- Scanned PDFs without a text layer aren't supported.
+- There are no user accounts: everyone using one instance shares the same documents.
+
+## Run it locally
+
+You need Python 3.12, Node.js 20 or later, and keys for
+[Gemini](https://aistudio.google.com/apikey), [Supabase](https://supabase.com) and
+[Tavily](https://app.tavily.com).
+
+**1. Database (once).** In the Supabase SQL Editor, run
+[`backend/sql/001_documents.sql`](backend/sql/001_documents.sql). Then copy the project URL and a
+secret key (`sb_secret_...`). The secret key bypasses all access rules, so use it only in the backend.
+
+**2. Backend**
 
 ```bash
 cd backend
-uv venv --python 3.12 .venv          # or: python3.12 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
-uv pip install -r requirements.txt   # or: pip install -r requirements.txt
-cp .env.example .env                 # then put your real keys in .env
+pip install -r requirements.txt
+cp .env.example .env          # then add your keys
 uvicorn agent:app --reload --port 8000
 ```
 
-The AG-UI endpoint is now at `http://localhost:8000/ag-ui`, and PDF upload is at
-`POST http://localhost:8000/upload`.
+The agent starts the MCP server by itself.
 
-You don't start the MCP server yourself: the agent runs it as a subprocess the first time
-it is needed, and stops it when the backend shuts down.
-
-## Answer verification
-
-1. **Citation check** (code): every `[file.pdf, p. N]` and `[title](url)` must match a source
-   that a tool returned for this question. A title without a url is turned into a link.
-2. **Claim check** (one LLM call): splits the draft into claims and labels each one
-   `supported`, `partially_supported` or `not_supported`, with evidence ids.
-3. **Policy** (code): return the answer, remove what isn't supported, or abstain.
-   Only whole parentheses, list items and clauses are cut out of a sentence. If that would leave a
-   broken sentence, the whole sentence is removed.
-
-The draft never reaches the browser: the chat shows a status until the final answer is ready.
-Each result is one JSON line in `backend/logs/verification.jsonl`. Set `VERIFY_ANSWERS=false` in
-`backend/.env` and restart the backend to turn verification off.
-
-A question takes at most 55 seconds (`TURN_TIMEOUT_SECONDS`), then the user gets a "busy" message.
-
-Run the offline tests from `backend/`:
-
-```bash
-python -m unittest discover tests
-```
-
-## Test the MCP server on its own
-
-The [MCP Inspector](https://github.com/modelcontextprotocol/inspector) is a small client for
-trying out MCP servers. From `backend/`, with the virtual environment active:
-
-```bash
-npx @modelcontextprotocol/inspector python mcp_server/web_search_server.py
-```
-
-In the page it opens, click **Connect**, then **Tools** → **List Tools** → `web_search`,
-enter a query and run it. The same from the command line:
-
-```bash
-# list the tools (no Tavily key needed)
-npx @modelcontextprotocol/inspector --cli python mcp_server/web_search_server.py \
-  --method tools/list
-
-# call web_search (uses one Tavily credit)
-npx @modelcontextprotocol/inspector --cli python mcp_server/web_search_server.py \
-  --method tools/call --tool-name web_search --tool-arg query="latest Python release"
-
-# see the missing-key error, whatever is in .env
-npx @modelcontextprotocol/inspector --cli env TAVILY_API_KEY= python mcp_server/web_search_server.py \
-  --method tools/call --tool-name web_search --tool-arg query="test"
-```
-
-## Test the agent with adk web
-
-ADK's developer UI shows every tool call with its arguments and result:
-
-```bash
-cd backend
-source .venv/bin/activate
-adk web . --port 8001                # then open http://localhost:8001
-```
-
-## Add a document
-
-Use the **Upload PDF** button in the UI, or the command line:
-
-```bash
-cd backend
-source .venv/bin/activate
-python ingest.py ../docs/<file>.pdf
-```
-
-Ingesting a file with the same name again replaces its old chunks. Scanned PDFs without a
-text layer are not supported.
-
-## Run the frontend
-
-In a second terminal:
+**3. Frontend**, in a second terminal
 
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local           # optional: the defaults already point to localhost:8000
 npm run dev
 ```
 
-Open http://localhost:3000 and upload a PDF and ask a question about it. Answers cite
-their source like `[file.pdf, p. 12]`, or a link for web results. To try each tool:
+Open http://localhost:3000, upload a PDF and ask a question. Two papers to try are in [`docs/`](docs).
 
-- *"How many attention heads does the base Transformer use?"* → `search_documents`
-- *"What is the latest stable Python version?"* → `web_search`
-- *"How does the paper define attention, and what is this week's AI news?"* → both
-- *"What time is it in Tokyo?"* → `get_current_time`
+### Useful commands
+
+Run these from `backend/` with the virtual environment active:
+
+```bash
+python -m unittest discover tests      # offline tests, no API keys needed
+python ingest.py ../docs/<file>.pdf    # add a PDF from the command line
+adk web . --port 8001                  # inspect every tool call
+npx @modelcontextprotocol/inspector python mcp_server/web_search_server.py   # test the MCP server
+```
+
+Set `VERIFY_ANSWERS=false` in `backend/.env` to turn verification off.
+
+## Project structure
+
+```
+backend/
+├── agent.py            agent, instruction, tools and FastAPI endpoints
+├── verified_agent.py   runs verification, shows progress, limits the time
+├── verification.py     LLM judge, policy and log
+├── citations.py        evidence and citation check
+├── search_limit.py     search limits per question
+├── models.py           retries, timeouts and the fallback model
+├── rag.py              PDF ingestion and vector search
+├── mcp_server/         web search MCP server
+├── sql/                table, index and search function
+├── eval/               questions, scoring and reports
+└── tests/              offline tests
+frontend/app/           chat, upload button, progress and verification badge
+docs/                   sample PDFs
+```
+
+## Acknowledgements
+
+The frontend and AG-UI wiring started from the official
+[ADK + CopilotKit guide](https://adk.dev/integrations/copilotkit/). The verification idea builds on
+TrustRAG, my earlier project on claim-level verification.
