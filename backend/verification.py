@@ -19,7 +19,9 @@ from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
-from citations import CITATION, Citation, Evidence, check_citations, split_nested_links, words
+from citations import (
+    CITATION, Citation, Evidence, check_citations, looks_like_title, split_nested_links, words
+)
 from models import reliable_model
 from settings import is_production
 
@@ -141,6 +143,34 @@ def _tokens(text: str) -> list[tuple[str, int, int]]:
     return [("".join(words(m[0])), m.start(), m.end()) for m in re.finditer(pattern, masked)]
 
 
+OPENING = "*_\"'“‘([`$"  # markdown and brackets that can stand before the first word of a quote
+CLOSES = {")": "(", "]": "[", "}": "{", "）": "（"}
+
+
+def _close_markup(draft: str, start: int, end: int) -> int:
+    """Move past the brackets, backticks and $ that close something opened inside the span.
+
+    A quote ends at its last word, so "`f([MASK])`" would leave "])`" behind when it is removed.
+    """
+    masked = _mask_citations(draft)
+    span = masked[start:end]
+    seen = {char: span.count(char) for char in "()[]{}（）`$"}
+    closed = end
+    for i in range(end, len(masked)):
+        char = masked[i]
+        if char.isalnum() or char.isspace():
+            break
+        if char in CLOSES:
+            closes = seen[CLOSES[char]] > seen[char]
+        else:  # the same character opens and closes
+            closes = char in "`$" and seen[char] % 2 == 1 and not masked[i + 1 : i + 2].isalnum()
+        if char in seen:
+            seen[char] += 1
+        if closes:
+            closed = i + 1
+    return closed
+
+
 def find_quote(quote: str, draft: str) -> tuple[int, int] | None:
     """Where the quote is in the draft, with its markdown, or None."""
     wanted = [t[0] for t in _tokens(quote)]
@@ -148,9 +178,9 @@ def find_quote(quote: str, draft: str) -> tuple[int, int] | None:
     for i in range(len(tokens) - len(wanted) + 1):
         if wanted and [t[0] for t in tokens[i : i + len(wanted)]] == wanted:
             start, end = tokens[i][1], tokens[i + len(wanted) - 1][2]
-            while start > 0 and draft[start - 1] in "*_\"'“‘(":
+            while start > 0 and draft[start - 1] in OPENING:
                 start -= 1
-            return start, end
+            return start, _close_markup(draft, start, end)
     return None
 
 
@@ -360,13 +390,27 @@ def _trust_only_real_evidence(claims: list[Claim], evidence: list[Evidence]) -> 
             claim.label = "not_supported"
 
 
+def _only_cites(text: str) -> bool:
+    """True for citations in parentheses or backticks: "([a.pdf, p. 1], [b.pdf, p. 2])"."""
+    inner = text.strip("`")
+    masked = _mask_citations(inner)
+    cites = [m for m in CITATION.finditer(inner) if not m["code"]]
+    if not cites or any(m["bracket"] and not looks_like_title(m[0][1:-1]) for m in cites):
+        return False  # "`[MASK]`"
+    return not {t[0] for t in _tokens(masked)} - {"see", "source", "sources"}
+
+
 def _sentence_end(draft: str, end: int) -> int:
     """Move past the punctuation and citations that belong to the text before `end`."""
     while end < len(draft):
         spaces = len(draft) - end - len(draft[end:].lstrip(" "))
         citation = CITATION.match(draft, end + spaces)
-        if citation and not citation["code"]:
+        # On the masked text, because urls can have parentheses too.
+        group = re.compile(r"[(（][^()（）\n]*[)）]").match(_mask_citations(draft), end + spaces)
+        if citation and (not citation["code"] or _only_cites(citation[0])):
             end = citation.end()
+        elif group and _only_cites(draft[group.start() : group.end()].replace("`", "")):
+            end = group.end()
         elif draft[end] in ".,;:!?*_\"'”’)。，；：！？":
             end += 1
         else:
@@ -378,6 +422,9 @@ def _apply_edits(draft: str, edits: list[tuple[int, int, str]]) -> str:
     """Replace the given parts of the draft, then tidy up what is left."""
     for start, end, text in sorted(edits, reverse=True):
         draft = draft[:start] + text + draft[end:]
+    if edits:  # parentheses whose citations were all removed, but not the ones of "`f ()`"
+        draft = re.sub(r"(```.*?```|`[^`\n]*`)| +[(（][ ,;]*[)）]", lambda m: m[1] or "", draft,
+                       flags=re.DOTALL)
     lines = []
     for line in draft.split("\n"):
         if line.count("**") % 2:  # an edit removed one half of the bold markers
@@ -434,7 +481,7 @@ def apply_policy(
             # Keep the citations that were inside the sentence.
             inside = [c.replacement for c in citations if start <= c.start < end and c.replacement]
             fix = options.pop().rstrip(".。 ")
-            if draft[start:end].lstrip("*_\"'“‘(")[0].isupper():
+            if draft[start:end].lstrip(OPENING)[0].isupper():
                 fix = fix[0].upper() + fix[1:]
             edits.append((start, _close_parenthesis(draft, start, end), " ".join([fix, *inside])))
         else:  # no safe fix, or fixes that disagree: remove the whole sentence
@@ -483,6 +530,39 @@ def apply_policy(
     return result("verified", answer)
 
 
+# --- Formulas -------------------------------------------------------------------
+
+
+# "$...$" in one line, but not "$$...$$", "US$5" or "$5-$10". Citations and code match first.
+_FORMULA = re.compile(
+    rf"{CITATION.pattern}|(?<![\w$\\])\$(?P<formula>[^\s$](?:[^$\n]*[^\s$\\])?)\$(?![\w$])", re.DOTALL)
+
+
+def _is_simple_formula(text: str) -> bool:
+    """True for "h = 8", "d_k" or "8". False for LaTeX commands, prose and amounts of money."""
+    if re.fullmatch(r"\d+(?:\.\d+)?|[^\W\d_](?:[_^]\w+)?", text):
+        return True
+    if not re.fullmatch(r"[\w(\-−][\w\s=<>≤≥≈+\-−/^.,()×·]*[\w)]", text) or not re.search(r"[=<>≤≥≈^×]", text):
+        return False
+    if re.search(r"[^\W\d_]\s+[^\W\d_]", text):  # two words in a row
+        return False
+    # "$5 = 4.60 EUR (in US$)" starts with an amount.
+    return not (text[0].isdigit() and re.search(r"[^\W\d_]{2}", text))
+
+
+def plain_formulas(text: str) -> str:
+    """Remove the $ signs around simple formulas: the UI doesn't render LaTeX."""
+    position = 0
+    while m := _FORMULA.search(text, position):
+        formula = m["formula"]
+        if formula and _is_simple_formula(formula):
+            text = text[: m.start()] + formula + text[m.end() :]
+            position = m.start() + len(formula)
+        else:  # the second $ may open the next formula
+            position = m.end() - 1 if formula else m.end()
+    return text
+
+
 # --- All steps together ---------------------------------------------------------
 
 
@@ -498,6 +578,7 @@ async def verify(question: str, draft: str, evidence: list[Evidence], tools: lis
             citations = check_citations(text, evidence)
             claims = await judge_claims(question, text, evidence)
             result = apply_policy(text, claims, citations, evidence)
+        result.answer = plain_formulas(result.answer)
         return result
     finally:  # also log when the judge fails
         _log(question, draft, evidence, tools, result, time.monotonic() - started)

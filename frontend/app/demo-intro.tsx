@@ -37,7 +37,7 @@ export function DemoIntro() {
         . The agent can also search the web, and checks its answers against the sources.
       </p>
       <p className="text-gray-600">
-        Please don&apos;t enter sensitive information. The first answer can take about 1 minute
+        Please don&apos;t enter sensitive information. The first answer can take up to 2 minutes
         while the server starts.
       </p>
     </header>

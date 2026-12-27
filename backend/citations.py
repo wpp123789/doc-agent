@@ -192,7 +192,7 @@ def _check_url_list(text: str, evidence: list[Evidence]) -> tuple[str, str]:
     return ("repaired" if all(_url_key(u) in by_url for u in urls) else "invalid"), links
 
 
-def _looks_like_title(text: str) -> bool:
+def looks_like_title(text: str) -> bool:
     """False for brackets that are not citations, such as [1], [0, 1] or [MASK]."""
     return len(re.findall(r"[^\W\d_]", text)) >= 3 and not re.fullmatch(r"[A-Z]+", text)
 
@@ -223,7 +223,7 @@ def check_citations(draft: str, evidence: list[Evidence]) -> list[Citation]:
         else:  # a title without a url
             title = m["bracket"][1:-1]
             whole = _find_by_title(title, evidence)
-            if whole is None and not _looks_like_title(title):
+            if whole is None and not looks_like_title(title):
                 continue
             # Not one title? Then maybe a list: [example.com, other.org]
             sources = [whole] if whole else [_find_by_title(t, evidence) for t in title.split(",")]

@@ -22,7 +22,7 @@ import verification
 import verified_agent
 from citations import build_evidence, check_citations, clean_url, split_nested_links
 from verification import (
-    ABSTAIN_MESSAGE, Claim, VerifierError, apply_policy, find_quote, safe_fix
+    ABSTAIN_MESSAGE, Claim, VerifierError, apply_policy, find_quote, plain_formulas, safe_fix
 )
 
 DOCS = {
@@ -302,6 +302,37 @@ class PolicyTest(unittest.TestCase):
         result = policy(draft, [claim("The base model uses 8 heads")])
         self.assertIn("These models are fast:", result.answer)
 
+    def test_removed_sentence_leaves_no_brackets_or_backticks(self):
+        ok = claim("The base model uses 8 heads")
+        for text, quote in [
+            ("It calls `predict([MASK])`.", None),  # left "])`."
+            ("It calls `predict([MASK])` [paper.pdf, p. 7].", None),
+            ("It calls `run()`.", None),
+            ("`[MASK]` is one of 900 tokens.", None),
+            ("It is in $\\{900\\}$.", None),
+            (f"{GPUS[:26]} `(see [paper.pdf, p. 7])`.", None),
+            # The judge leaves the citations out of the quote.
+            (f"{GPUS[:26]} `[paper.pdf, p. 7]`.", GPUS[:26]),
+            (f"{GPUS[:26]} ([paper.pdf, p. 7]).", GPUS[:26]),
+            (f"{GPUS[:26]} (`[paper.pdf, p. 7]`).", GPUS[:26]),
+            (f"{GPUS[:26]} (see [paper.pdf, p. 7], [paper.pdf, p. 9]).", GPUS[:26]),
+        ]:
+            with self.subTest(text):
+                bad = claim(quote or text, "not_supported", (), main=False)
+                result = policy(f"{HEADS} {text} `[MASK]` is a token.", [ok, bad])
+                self.assertEqual(
+                    result.answer, f"{HEADS} `[MASK]` is a token.\n\n{verification.REMOVED_NOTE}")
+
+    def test_fix_leaves_no_brackets_or_backticks(self):
+        text, fix = "It has 6 layers, and it calls `predict([MASK])`.", "It has 6 layers."
+        result = policy(text, [claim(text, "partially_supported", fix=fix)])
+        self.assertEqual(result.answer, f"{fix}\n\n{verification.REMOVED_NOTE}")
+
+    def test_wrong_citation_in_parentheses_leaves_no_empty_parentheses(self):
+        draft = "It is fast ([Unknown Page], [Other Page]). Call `f ()`."
+        result = policy(draft, [claim("Call f", ids=("D1",))])
+        self.assertTrue(result.answer.startswith("It is fast. Call `f ()`.\n"))
+
     def test_sentences_the_judge_skipped_are_logged(self):
         draft = f"# A heading of more than five words\n{HEADS} It also works very well for images."
         draft += " [BERT (language model). A Long Title With Many Words In It]"
@@ -313,6 +344,31 @@ class PolicyTest(unittest.TestCase):
         result = policy(draft, [claim("BERT is based on it", ids=("W1",))])
         self.assertEqual(result.action, "verified")
         self.assertIn("](https://en.wikipedia.org/wiki/BERT_(language_model))", result.answer)
+
+
+class FormulaTest(unittest.TestCase):
+    def test_simple_formulas_lose_their_dollar_signs(self):
+        for text, expected in [
+            ("**8** heads (denoted as $h = 8$) [a.pdf, p. 5].", "**8** heads (denoted as h = 8) [a.pdf, p. 5]."),
+            ("a stack of **$N = 6$** layers", "a stack of **N = 6** layers"),
+            ("$d_k = 64$, $d_model=512$ and $h$", "d_k = 64, d_model=512 and h"),
+            ("$8$ heads, $10^9$ words, $p < 0.05$", "8 heads, 10^9 words, p < 0.05"),
+            ("It costs $5 with $h = 8$.", "It costs $5 with h = 8."),
+            ("有$h = 8$个头", "有$h = 8$个头"),
+            ("有 $h = 8$ 个头，", "有 h = 8 个头，"),
+        ]:
+            with self.subTest(text):
+                self.assertEqual(plain_formulas(text), expected)
+
+    def test_money_code_links_and_latex_are_kept(self):
+        for text in [
+            "It costs $5.", "$5 and $10", "$5-$10", "$5/$10", "from $5 to 10$", "$5, $6 or $7.50",
+            "US$5 = 4.60 EUR, US$6", "$5 (US$)", "$5 = 4.60 EUR (5 US$)", "$1,000 < $2,000",
+            "$5M+ and $10M+", "\\$5 = x\\$", "$AAPL and $TSLA", "`$h = 8$`", "```\n$h = 8$\n```",
+            "[A](https://a.com/$h=8$)", "$$h = 8$$", r"$\alpha = 0.6$", r"$\epsilon = 10^{-9}$",
+        ]:
+            with self.subTest(text):
+                self.assertEqual(plain_formulas(text), text)
 
 
 class FakeModel(BaseLlm):
@@ -368,6 +424,13 @@ class ClaimCheckTest(OfflineCase):
         entry = self.log()[0]
         self.assertEqual(entry["claims"][0]["evidence_ids"], ["D1"])
         self.assertEqual((entry["action"], entry["question"]), ("verified", "How many?"))
+
+    async def test_final_answer_has_no_dollar_signs_around_formulas(self):
+        text = "The base model uses 8 heads ($h = 8$)"
+        self.mock_judge(judgement(claim(text)))
+        result = await verification.verify("q", f"{text} [paper.pdf, p. 4].", EVIDENCE, ["search_documents"])
+        self.assertEqual((result.action, result.answer),
+                         ("verified", "The base model uses 8 heads (h = 8) [paper.pdf, p. 4]."))
 
     async def test_malformed_web_link_is_repaired(self):
         """The draft of hold_web_04 in the held-out evaluation: a link inside another link."""

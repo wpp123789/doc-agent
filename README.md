@@ -3,6 +3,9 @@
 A question-answering agent for your PDFs and the web. It cites its sources, and **checks every
 answer against the evidence it retrieved before showing it**.
 
+**[Live demo](https://doc-agent-lime.vercel.app)**. The server sleeps when nobody uses it, so the first
+answer after a break can take up to 2 minutes.
+
 Built with Google ADK, MCP, Supabase pgvector, CopilotKit and Next.js.
 
 ## Highlights
@@ -78,8 +81,8 @@ The rules were written before the runs, and wrong answers were never run again. 
 - Median time was 7.3 s per question, of which 1.3 s was verification.
 - The right page was in the top 4 results of the first search for 7 of 9 questions.
 
-This is one run on a small sample. It measures commit `40c7d94`, before the search limits and a link
-fix were added.
+This is one run on a small sample. It measures commit `40c7d94`, before the search limits and small
+fixes to links and formatting were added.
 
 ### The check I removed
 
