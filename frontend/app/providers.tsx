@@ -12,6 +12,7 @@ export function Providers({ children }: { children: React.ReactNode }) {
       runtimeUrl="/api/copilotkit"
       useSingleEndpoint={false}
       renderCustomMessages={customMessageRenderers}
+      enableInspector={false} // a developer tool that sends telemetry from the browser
     >
       {children}
     </CopilotKitProvider>

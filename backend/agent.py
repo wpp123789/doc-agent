@@ -22,19 +22,27 @@ from google.adk.apps import App, ResumabilityConfig
 from google.adk.tools.mcp_tool import McpToolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from mcp import StdioServerParameters
-from ag_ui_adk import ADKAgent, add_adk_fastapi_endpoint
+from ag_ui_adk import add_adk_fastapi_endpoint
 from pypdf.errors import PyPdfError
 
 import rag
+from backend_guard import MAX_UPLOAD_BYTES, BackendGuard
 from models import reliable_model
+from settings import load_settings
+from usage_limit import LimitedAgent, visitor_from_request
 from verified_agent import VerifiedAgent
 
 # Load GOOGLE_API_KEY (and anything else) from backend/.env.
 load_dotenv()
 logger = logging.getLogger(__name__)
 
+# Stops the app here if a setting is missing or wrong.
+settings = load_settings()
+
 # Set VERIFY_ANSWERS=false in backend/.env to get answers without verification.
 VERIFY_ANSWERS = os.getenv("VERIFY_ANSWERS", "true").strip().lower() != "false"
+
+MAX_UPLOAD_PAGES = 50
 
 # A few cities the demo tool knows about, mapped to IANA time zones.
 CITY_TIMEZONES = {
@@ -91,15 +99,18 @@ class SharedMcpToolset(McpToolset):
 
 
 # MCP client: starts our web search server as a subprocess and talks to it over stdio.
-# Nothing is started here: ADK connects when the agent first needs its tools.
+# Nothing is started here: lifespan() connects, or ADK does when the agent needs its tools.
 web_search_toolset = SharedMcpToolset(
     connection_params=StdioConnectionParams(
         server_params=StdioServerParameters(
             command=sys.executable,  # the same Python (and packages) as this app
             args=[str(Path(__file__).resolve().parent / "mcp_server" / "web_search_server.py")],
+            # MCP passes on only a few variables, and in production there is no .env file to read.
+            env={"TAVILY_API_KEY": os.getenv("TAVILY_API_KEY", "")},
         ),
-        # ADK also applies this to each tool call, so keep it above Tavily's 15 seconds.
-        timeout=20,
+        # For starting the server, which took 20 seconds with the 0.1 CPU of a free host. ADK also
+        # applies it to each tool call, but there the server's own limit of 15 seconds comes first.
+        timeout=60,
     ),
     tool_filter=["web_search"],
 )
@@ -172,7 +183,7 @@ adk_app = App(
     root_agent=root_agent,
     resumability_config=ResumabilityConfig(is_resumable=True),
 )
-ag_ui_agent = ADKAgent.from_app(
+ag_ui_agent = LimitedAgent.from_app(
     adk_app,
     user_id="local_user",
     use_in_memory_services=True,
@@ -181,46 +192,71 @@ ag_ui_agent = ADKAgent.from_app(
         streaming_mode=StreamingMode.NONE if VERIFY_ANSWERS else StreamingMode.SSE
     ),
 )
+ag_ui_agent.settings = settings
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Start the MCP server now, so the first question doesn't have to wait for it.
+    try:
+        await web_search_toolset.get_tools()
+    except Exception:
+        logger.exception("Could not start the web search server, trying again with a question")
     yield  # the app runs here
     await web_search_toolset.shutdown()  # on shutdown: end the MCP server process
 
 
 # FastAPI app with the AG-UI endpoint at POST /ag-ui.
 app = FastAPI(title="doc_agent", lifespan=lifespan)
-add_adk_fastapi_endpoint(app, ag_ui_agent, path="/ag-ui")
+add_adk_fastapi_endpoint(
+    app, ag_ui_agent, path="/ag-ui", extract_state_from_request=visitor_from_request
+)
 
+# The last one added runs first, so the browser can also read the errors of BackendGuard.
+app.add_middleware(BackendGuard, secret=settings.shared_secret)
 # Let the frontend (a different origin) call /upload from the browser.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=settings.allowed_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+@app.get("/health")
+def health() -> dict:
+    """For the hosting platform: the app is running. Doesn't call any other service."""
+    return {"status": "ok"}
+
+
+def upload_disabled() -> None:
+    raise HTTPException(403, "Uploads are turned off.")
+
+
 # A plain "def" endpoint: FastAPI runs it in a thread, so ingestion doesn't block the chat.
-@app.post("/upload")
 def upload(file: UploadFile) -> dict:
     """Ingest an uploaded PDF and return its number of chunks."""
     name = Path(file.filename or "").name
     if not name.lower().endswith(".pdf"):
         raise HTTPException(400, "Please upload a PDF file.")
+    if (file.size or 0) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, f"The file is larger than {MAX_UPLOAD_BYTES // 1024**2} MB.")
     # PyPDFLoader needs a real file, so save the upload to a temporary folder.
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "upload.pdf"
         with path.open("wb") as out:
             shutil.copyfileobj(file.file, out)
         try:
-            chunks = rag.ingest_pdf(str(path), source=name)
+            chunks = rag.ingest_pdf(str(path), source=name, max_pages=MAX_UPLOAD_PAGES)
         except PyPdfError:
             raise HTTPException(400, "This file is not a readable PDF.")
-        except ValueError as e:  # e.g. a PDF without text
+        except ValueError as e:  # e.g. no text, or too many pages
             raise HTTPException(400, str(e))
         except Exception:
             logger.exception("Ingesting %s failed", name)
             raise HTTPException(500, "Ingestion failed, see the backend log.")
     return {"filename": name, "chunks": chunks}
+
+
+# upload_disabled has no file parameter, so the body isn't read when uploads are off.
+app.post("/upload")(upload if settings.enable_upload else upload_disabled)

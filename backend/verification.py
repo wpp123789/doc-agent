@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from citations import CITATION, Citation, Evidence, check_citations, split_nested_links, words
 from models import reliable_model
+from settings import is_production
 
 logger = logging.getLogger(__name__)
 
@@ -503,7 +504,9 @@ async def verify(question: str, draft: str, evidence: list[Evidence], tools: lis
 
 
 def _log(question, draft, evidence, tools, result: Result, seconds: float) -> None:
-    """Append one JSON line to logs/verification.jsonl."""
+    """Append one JSON line to logs/verification.jsonl. Not in production: it has the questions."""
+    if is_production():
+        return
     entry = {
         "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "question": question,

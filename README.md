@@ -15,6 +15,8 @@ Built with Google ADK, MCP, Supabase pgvector, CopilotKit and Next.js.
 - **Measured, including what didn't work.** An evaluation showed that one of my own checks made
   answers worse, so I removed it. See [Evaluation](#evaluation).
 - **Built for failures.** Retries, a fallback model, search limits and a time limit per question.
+- **Safe to publish.** Daily question limits, a backend that only accepts its own frontend, and no
+  uploads. See [Public demo](#public-demo).
 
 ## Architecture
 
@@ -108,6 +110,28 @@ with the retrieved evidence, so it can't tell when that evidence is outdated or 
 was never found. Injected errors are also easier to spot than real ones. **The next gains should come
 from retrieval, not from more verification.**
 
+## Public demo
+
+The public version answers questions about the two papers in [`docs/`](docs) and the web. Visitors
+don't need an account, so limits protect the API keys:
+
+| Limit | Default |
+| --- | --- |
+| Questions per day, all visitors | 30 |
+| Questions per day, one visitor | 10 |
+| Questions at the same time | 2 |
+| Length of a question | 500 characters |
+
+- **Counting.** One Postgres function checks and counts in a single step, so simultaneous questions
+  can't pass the limit and a restart doesn't reset it. If counting fails, the question is refused.
+- **Visitors** are recognized by a salted hash of their IP address. The address itself isn't stored.
+- **Access.** The backend only accepts requests with a secret that the Next.js server adds. The browser
+  never sees it.
+- **Uploads are off** by default, because everyone shares the same documents. When turned on for local
+  use, a PDF can have up to 10 MB and 50 pages.
+
+[DEPLOY.md](DEPLOY.md) has the steps and all settings.
+
 ## Engineering notes
 
 - **Runaway searches.** One question triggered 17 searches and used up the rate limit. A limit in
@@ -145,17 +169,18 @@ cd backend
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env          # then add your keys
+cp .env.example .env          # then add your keys, and set ENABLE_UPLOAD=true to upload PDFs
 uvicorn agent:app --reload --port 8000
 ```
 
-The agent starts the MCP server by itself.
+The agent starts the MCP server by itself. The daily limits only apply in production.
 
 **3. Frontend**, in a second terminal
 
 ```bash
 cd frontend
 npm install
+cp .env.example .env.local    # set NEXT_PUBLIC_ENABLE_UPLOAD=true to show the upload button
 npm run dev
 ```
 
@@ -185,11 +210,15 @@ backend/
 ├── search_limit.py     search limits per question
 ├── models.py           retries, timeouts and the fallback model
 ├── rag.py              PDF ingestion and vector search
+├── settings.py         environment variables, checked at startup
+├── backend_guard.py    shared secret and request size
+├── usage_limit.py      question limits of the public demo
+├── Dockerfile          production image
 ├── mcp_server/         web search MCP server
-├── sql/                table, index and search function
+├── sql/                tables, vector search and question counter
 ├── eval/               questions, scoring and reports
 └── tests/              offline tests
-frontend/app/           chat, upload button, progress and verification badge
+frontend/app/           chat, introduction, upload button, progress and verification badge
 docs/                   sample PDFs
 ```
 

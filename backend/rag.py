@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from pypdf import PdfReader
 from supabase import Client, create_client
 
 load_dotenv()
@@ -44,13 +45,16 @@ def get_embeddings() -> GoogleGenerativeAIEmbeddings:
     )
 
 
-def ingest_pdf(path: str, source: str | None = None) -> int:
+def ingest_pdf(path: str, source: str | None = None, max_pages: int | None = None) -> int:
     """Load, split, embed and store a PDF. Returns the number of chunks.
 
     `source` is the file name used in citations (default: the name in `path`).
     Ingesting the same file name again replaces its old chunks.
+    More pages than `max_pages` raise a ValueError.
     """
     source = source or Path(path).name
+    if max_pages and (pages := len(PdfReader(path).pages)) > max_pages:
+        raise ValueError(f"This PDF has {pages} pages. The limit is {max_pages}.")
 
     # 1. Load: one LangChain document per page.
     pages = PyPDFLoader(path).load()

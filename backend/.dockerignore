@@ -1,0 +1,6 @@
+# Only what the app needs: list everything, then add the exceptions.
+*
+!*.py
+!mcp_server/*.py
+!requirements.txt
+ingest.py

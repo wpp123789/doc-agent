@@ -3,7 +3,8 @@
 // "Upload PDF" button: posts the file to the backend /upload endpoint.
 import { useState, type ChangeEvent } from "react";
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL ?? "http://localhost:8000";
+// The default is only for development: next.config.ts stops a production build without this URL.
+const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
 
 export function UploadButton() {
   const [uploading, setUploading] = useState(false);
