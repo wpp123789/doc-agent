@@ -1,4 +1,4 @@
-"""An ADK agent that verifies its answer, shows its status and limits the time per question."""
+"""An ADK agent that verifies its answer, shows its status and limits the time and searches."""
 
 import asyncio
 import logging
@@ -12,8 +12,10 @@ from google.adk.models import FallbackModel
 from google.adk.utils.context_utils import Aclosing
 from google.genai import types
 from google.genai.errors import APIError
+from pydantic import PrivateAttr
 
 from citations import build_evidence
+from search_limit import SearchLimiter
 from verification import VerifierError, verify
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,12 @@ class VerifiedAgent(LlmAgent):
     """
 
     verify_answers: bool = True
+    _limiter: SearchLimiter = PrivateAttr(default_factory=SearchLimiter)
+
+    def model_post_init(self, context) -> None:
+        super().model_post_init(context)
+        self.before_tool_callback = self._limiter.before_tool
+        self.after_tool_callback = self._limiter.after_tool
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         deadline = time.monotonic() + TURN_TIMEOUT_SECONDS
@@ -53,6 +61,7 @@ class VerifiedAgent(LlmAgent):
         pending = {}  # tool calls without a result yet: {call id: tool name}
         answered = streaming = False
         message = ERROR_MESSAGE
+        self._limiter.start_turn(ctx.invocation_id)
 
         # The status and the verification result reach the UI as AG-UI shared state.
         yield self._event(ctx, status="Thinking...", verification=None)
@@ -108,6 +117,8 @@ class VerifiedAgent(LlmAgent):
                 message = BUSY_MESSAGE
         except Exception:
             logger.exception("No answer: unexpected error")
+        finally:
+            self._limiter.end_turn(ctx.invocation_id)
 
         if not answered:
             # Close open tool calls: Gemini rejects a history with a call but no result.

@@ -450,6 +450,70 @@ class AgentTest(OfflineCase):
         self.assertIn(GPUS, self.text)
         self.assertFalse(self.log_file.exists())
 
+    @staticmethod
+    def search(*queries, tool="search_documents"):
+        return [types.Part(function_call=types.FunctionCall(name=tool, args={"query": q}))
+                for q in queries]
+
+    def counting_tool(self, name="search_documents"):
+        """A slow search that records its queries, and returns them."""
+        self.queries = []
+
+        async def tool(query: str) -> dict:
+            """Search."""
+            self.queries.append(query)
+            await asyncio.sleep(0.01)
+            return {"status": "success", "results": [], "query": query}
+
+        tool.__name__ = name
+        return tool
+
+    @staticmethod
+    def responses(events):
+        return [r.response for e in events for r in e.get_function_responses()]
+
+    async def test_searches_are_limited(self):
+        for name, limit in (("search_documents", 4), ("web_search", 3)):
+            with self.subTest(name):
+                tool = self.counting_tool(name)
+                calls = [self.search(f"q{i}", tool=name) for i in range(limit + 2)]
+                events = await self.run_turn(*calls, "Not found.", tool=tool, verify_answers=False)
+                self.assertEqual(self.queries, [f"q{i}" for i in range(limit)])
+                statuses = [r["status"] for r in self.responses(events)]
+                self.assertEqual(statuses, ["success"] * limit + ["limit_reached"] * 2)
+                self.assertIn("say that you could not find it", self.responses(events)[-1]["message"])
+                self.assertEqual(self.text, "Not found.")
+
+    async def test_parallel_searches_are_limited_too(self):
+        queries = [f"q{i}" for i in range(6)]
+        events = await self.run_turn(self.search(*queries), "Hi", tool=self.counting_tool(),
+                                     verify_answers=False)
+        self.assertEqual(self.queries, queries[:4])
+        self.assertEqual(len(self.responses(events)), 6)
+
+    async def test_same_search_runs_once_and_does_not_count(self):
+        # In parallel, in later steps, and after the limit is reached.
+        events = await self.run_turn(
+            self.search("a", "a"), self.search("a"), self.search("b", "c", "d"), self.search("e"),
+            self.search("a"), "Hi", tool=self.counting_tool(), verify_answers=False)
+        self.assertEqual(self.queries, ["a", "b", "c", "d"])
+        self.assertEqual([r.get("query") for r in self.responses(events)],
+                         ["a", "a", "a", "b", "c", "d", None, "a"])
+
+    async def test_count_starts_again_in_every_turn(self):
+        tool = self.counting_tool()
+        self.model = FakeModel(answers=[self.search(*"abcde"), "Hi", self.search("a", "f"), "Hi"])
+        agent = verified_agent.VerifiedAgent(
+            name="test", model=self.model, tools=[tool], verify_answers=False)
+        runner = InMemoryRunner(agent=agent, app_name="test")
+        await runner.session_service.create_session(app_name="test", user_id="u", session_id="s")
+        for _ in range(2):
+            async for _ in runner.run_async(
+                    user_id="u", session_id="s", new_message=types.UserContent("Hi")):
+                pass
+        self.assertEqual(self.queries, [*"abcd", "a", "f"])
+        self.assertEqual(agent._limiter._turns, {})  # nothing is kept after a turn
+
 
 if __name__ == "__main__":
     unittest.main()

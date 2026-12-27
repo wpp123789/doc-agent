@@ -34,6 +34,7 @@ doc-agent/
 │   ├── agent.py            # ADK agent + FastAPI app with the /ag-ui and /upload endpoints
 │   ├── models.py           # Gemini with retries and a fallback model
 │   ├── verified_agent.py   # ADK agent that verifies, shows its status, limits the time
+│   ├── search_limit.py     # at most 4 document and 3 web searches per question
 │   ├── verification.py     # claim check (LLM judge), policy and log
 │   ├── citations.py        # evidence and citation check (plain code)
 │   ├── tests/              # offline tests, no API keys needed
