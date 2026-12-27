@@ -83,6 +83,28 @@ CITATION = re.compile(
     re.DOTALL,
 )
 
+# Links that the model put into the parentheses of another link: "[A](url1, [B](url2))".
+_PLAIN_URL = r"https?://(?:[^\s()<>\[\]]|\([^\s()]*\))+?"
+_NESTED_LINKS = re.compile(
+    rf"(?P<code>```.*?```|`[^`\n]*`)"
+    rf"|(?P<first>{_TITLE}\( *{_PLAIN_URL})"
+    rf"(?P<rest>(?: *[,;] *(?:{_TITLE}\( *{_PLAIN_URL} *\)|{_PLAIN_URL}))+)"
+    rf"(?: *\)|(?<=\)))",  # the last parenthesis may be missing
+    re.DOTALL,
+)
+
+
+def split_nested_links(draft: str) -> str:
+    """Turn "[A](url1, [B](url2))" into "[A](url1), [B](url2)", so each link can be checked."""
+    def split(m: re.Match) -> str:
+        if m["code"]:
+            return m[0]
+        rest = re.sub(rf"(?<=[,; ])({_PLAIN_URL})(?= *(?:[,;]|$))", r"[\1](\1)", m["rest"])
+        return f"{m['first']}){rest}"
+
+    return _NESTED_LINKS.sub(split, draft)
+
+
 TRACKING_PARAMS = {"gclid", "fbclid", "msclkid", "igshid", "mc_cid", "mc_eid", "ref_src"}
 
 

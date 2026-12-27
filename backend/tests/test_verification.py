@@ -20,7 +20,7 @@ from google.genai.errors import ClientError, ServerError
 
 import verification
 import verified_agent
-from citations import build_evidence, check_citations, clean_url
+from citations import build_evidence, check_citations, clean_url, split_nested_links
 from verification import (
     ABSTAIN_MESSAGE, Claim, VerifierError, apply_policy, find_quote, safe_fix
 )
@@ -109,6 +109,18 @@ class CitationTest(unittest.TestCase):
         self.assertEqual(self.check(f"[{arxiv}, https://example.com/x]"), [("invalid", link)])
         self.assertEqual(self.check(f"[Some title, [arXiv]({arxiv})]"), [("repaired", link)])
         self.assertEqual(self.check("[https://example.com/x]"), [("invalid", "")])
+
+    def test_links_inside_the_parentheses_of_a_link(self):
+        a, b = "[A](https://a.com/x_(y))", "[B](https://b.com/2,3)"
+        for draft, expected in [
+            (f"See {a[:-1]}, {b}).", f"See {a}, {b}."),
+            (f"See {a[:-1]}, {b}.", f"See {a}, {b}."),  # one parenthesis missing
+            (f"See {a[:-1]}; {b}, {a}).", f"See {a}; {b}, {a}."),
+            (f"See {b[:-1]}, https://c.com/z).", f"See {b}, [https://c.com/z](https://c.com/z)."),
+        ]:
+            self.assertEqual(split_nested_links(draft), expected)
+        for draft in (f"See {a}, {b}.", f"({b})", f"`{a[:-1]}, {b})`", "f(x, [1](y))"):
+            self.assertEqual(split_nested_links(draft), draft)
 
     def test_site_names(self):
         link = "[[1706.03762] Attention Is All You Need](https://arxiv.org/abs/1706.03762)"
@@ -356,6 +368,23 @@ class ClaimCheckTest(OfflineCase):
         entry = self.log()[0]
         self.assertEqual(entry["claims"][0]["evidence_ids"], ["D1"])
         self.assertEqual((entry["action"], entry["question"]), ("verified", "How many?"))
+
+    async def test_malformed_web_link_is_repaired(self):
+        """The draft of hold_web_04 in the held-out evaluation: a link inside another link."""
+        wiki, acm = "https://www.wikiwand.com/en/Turing_Award", "https://awards.acm.org/turing"
+        text = ("As of 2026, the most recent recipients of the ACM A.M. Turing Award are **Charles H. "
+                "Bennett** and **Gilles Brassard**, who received the 2025 award for their essential "
+                "role in establishing the foundations of quantum information science and "
+                "transforming secure communication and computing")
+        evidence = build_evidence([("web_search", {"status": "success", "results": [
+            {"title": "Turing Award - Wikiwand", "url": wiki, "content": "Bennett, Brassard"},
+            {"title": "ACM A.M. Turing Award", "url": acm, "content": "Bennett, Brassard"}]})])
+        self.mock_judge(judgement(claim(text, ids=("W1", "W2"))))
+        draft = f"{text} [Turing Award - Wikiwand]({wiki}, [ACM A.M. Turing Award]({acm}))."
+        result = await verification.verify("Who?", draft, evidence, ["web_search"])
+        self.assertEqual(result.action, "verified")
+        self.assertEqual(result.answer, f"{text} [Turing Award - Wikiwand]({wiki}), "
+                                        f"[ACM A.M. Turing Award]({acm}).")
 
     async def test_invalid_json_is_asked_once_more(self):
         judge = self.mock_judge('{"claims": [{"claim": 1}]}', judgement())

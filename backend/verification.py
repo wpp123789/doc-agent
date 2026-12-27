@@ -19,7 +19,7 @@ from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 from pydantic import BaseModel, Field, ValidationError
 
-from citations import CITATION, Citation, Evidence, check_citations, words
+from citations import CITATION, Citation, Evidence, check_citations, split_nested_links, words
 from models import reliable_model
 
 logger = logging.getLogger(__name__)
@@ -493,9 +493,10 @@ async def verify(question: str, draft: str, evidence: list[Evidence], tools: lis
         if tools and set(tools) == {"get_current_time"}:
             result = Result("skipped", draft, "only used the time tool")
         else:
-            citations = check_citations(draft, evidence)
-            claims = await judge_claims(question, draft, evidence)
-            result = apply_policy(draft, claims, citations, evidence)
+            text = split_nested_links(draft)
+            citations = check_citations(text, evidence)
+            claims = await judge_claims(question, text, evidence)
+            result = apply_policy(text, claims, citations, evidence)
         return result
     finally:  # also log when the judge fails
         _log(question, draft, evidence, tools, result, time.monotonic() - started)
